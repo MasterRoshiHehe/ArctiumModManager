@@ -34,6 +34,7 @@ Three problems this tool solves:
 | **Texture swap ("use another texture")** | Puts any texture (modded, or a game texture no item uses) under another texture's file name, so an item you own shows it. Stored as `remap[targetPath] = {lc: sourcePath, src: sourceKey or "@game"}`. |
 | **Items** | Search game items by name, show the textures/models each one uses, and pick which mod's replacer it uses. Groups items into official sets (ItemSet) and "look-alike sets". |
 | **Hair mixer** | For a body model, take each hair style (geoset 0xx) from any mod's version of that model, or from the game, and merge it into the chosen body's .m2/.skin. |
+| **Body parts** | Same merge for any other geoset (e.g. torso 2202, the one shown under chest armour): take it from another mod's version of the same model. No head fit; the new part's open edges (by position) snap onto the nearest vertex of other part groups within `snap` (default 0.03), copying position and normal. Stored in `profile.hair[lc][id]` with id >= 100, plus `snap` in hundredths. |
 | **Load order & build** | Order the mod folders, turn them on or off, see conflicts, press Build. That fills `Output\` with hard links and writes one combined mapping file. |
 | **Missing texture check** | Scans each built .m2's TXID chunk for file IDs that are neither in the game nor in a mapping. It guesses when there is exactly one candidate new .blp in the same folder, and reports the rest. |
 
@@ -112,7 +113,7 @@ Why it is split this way: browsers can't read arbitrary disk paths or make hard 
 | File | Content |
 |---|---|
 | `settings.json` | `{ "WowRoot", "Product", "ModsRoot", "ArctiumState" }` |
-| `profile.json` | `{ version:1, sources:[{path, enabled}] (ordered, top wins), picks:{ lcPath: sourceKey or "@game" }, remap:{ targetLc: {lc, src} }, hair:{ modelLc: { geosetId: {src, fit} } }, extraMappings:[paths], imported:true }` |
+| `profile.json` | `{ version:1, sources:[{path, enabled}] (ordered, top wins), picks:{ lcPath: sourceKey or "@game" }, remap:{ targetLc: {lc, src} }, hair:{ modelLc: { geosetId: {src, from, fit, model?, color?, tex?, scale?, up?, snap?} } } (ids >= 100 are body parts), extraMappings:[paths], imported:true }` |
 | `extra-mappings.txt` | Mapping lines the tool worked out itself (guessed fixes). |
 | `<output>\LoadOrder-mappings.txt` | **Written by Build** into the output folder (kept there by a `K` line): every mapping line needed by the current build. The user adds this one file in Arctium. |
 | `build-report.txt` | Optional. |
