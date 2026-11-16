@@ -97,6 +97,14 @@ function boneMap(dBones, tBones) {
 }
 const headPivot = (bones) => bones.find((b) => b.key === 6)?.pivot;
 
+// every part (geoset) id a skin draws
+export function geosetIdsOf(skinU8) {
+  const s = readSkin(skinU8), ids = new Set();
+  for (const r of s.subs) { const i = subInfo(r); if (i.indexCount) ids.add(i.id); }
+  return ids;
+}
+const vpos = (verts, g) => { const d = DV(verts); return [d.getFloat32(g * 48, true), d.getFloat32(g * 48 + 4, true), d.getFloat32(g * 48 + 8, true)]; };
+
 // target: { m2, skin, bones }; donors: [{ id, m2, skin, bones, fit }]
 // returns { m2, skin, notes }
 export function mixHair(target, donors) {
@@ -113,7 +121,29 @@ export function mixHair(target, donors) {
     if (li < 0) { T.texLookup.push(ti); li = T.texLookup.length - 1; T.texAdded = true; }
     return li;
   };
-  const tHair = TS.batches.filter((b) => { const s = subInfo(TS.subs[DV(b).getUint16(4, true)]); return s.id > 0 && s.id < 100; });
+  const donorIds = new Set(donors.map((d) => d.id));
+  const tHair = TS.batches.filter((b) => { const s = subInfo(TS.subs[DV(b).getUint16(4, true)]); return (s.id > 0 && s.id < 100) || donorIds.has(s.id); });
+  // body parts: where the rest of the body is, so a new part's open edges can be pulled onto it (closes gaps at the seams)
+  const seamPts = new Map(); // group -> grid of [x,y,z,global vertex] from other part groups
+  const seamGrid = (group) => {
+    if (seamPts.has(group)) return seamPts.get(group);
+    const grid = new Map(), seen = new Set(), C = 0.05;
+    for (const r of TS.subs) {
+      const i = subInfo(r); if (!i.indexCount || Math.floor(i.id / 100) === group || donorIds.has(i.id) || (i.id > 0 && i.id < 100)) continue;
+      for (let k = 0; k < i.indexCount; k++) {
+        const g = TS.vmap[TS.tri[i.indexStart + k]]; if (seen.has(g)) continue; seen.add(g);
+        const p = vpos(T.verts, g), key = p.map((x) => Math.floor(x / C)).join(",");
+        if (!grid.has(key)) grid.set(key, []); grid.get(key).push([p[0], p[1], p[2], g]);
+      }
+    }
+    const near = (p, tol) => {
+      let best = null, bd = tol * tol; const c = p.map((x) => Math.floor(x / C)), r = Math.ceil(tol / C);
+      for (let a = -r; a <= r; a++) for (let b = -r; b <= r; b++) for (let e = -r; e <= r; e++)
+        for (const q of grid.get(`${c[0] + a},${c[1] + b},${c[2] + e}`) || []) { const dd = (q[0] - p[0]) ** 2 + (q[1] - p[1]) ** 2 + (q[2] - p[2]) ** 2; if (dd < bd) { bd = dd; best = q; } }
+      return best;
+    };
+    seamPts.set(group, near); return near;
+  };
   // how many vertices each donor hairstyle needs
   const prep = [];
   for (const don of donors) {
@@ -167,7 +197,7 @@ export function mixHair(target, donors) {
     });
     const freed = len - vmap.length;
     TS.vmap = vmap; TS.bones = bones; TS.tri = tri;
-    if (freed) notes.push(`${freed} vertices freed from the replaced hairstyles`);
+    if (freed) notes.push(`${freed} vertices freed from the replaced parts`);
   }
   let freeAt = 0;
   const place = (v) => {
@@ -186,7 +216,22 @@ export function mixHair(target, donors) {
     const xf = (p) => [dest[0] + (p[0] - anchor[0]) * sc, dest[1] + (p[1] - anchor[1]) * sc, dest[2] + (p[2] - anchor[2]) * sc + up];
     const off = [dest[0] - anchor[0], dest[1] - anchor[1], dest[2] - anchor[2] + up];
     const texLi = don.texFid ? texLookupFor(don.texFid) : -1;
-    let added = 0;
+    let added = 0, snapped = 0, open = 0;
+    const edgeKeys = new Set();
+    if (don.snap > 0) {
+      const pk = (sv) => vpos(D.verts, DS.vmap[sv]).map((x) => Math.round(x * 1e4)).join(",");
+      const cnt = new Map();
+      DS.subs.forEach((dr) => {
+        const ds = subInfo(dr); if (ds.id !== from || !ds.indexCount) return;
+        for (let k = 0; k + 2 < ds.indexCount; k += 3) {
+          const t = [0, 1, 2].map((j) => pk(DS.tri[ds.indexStart + k + j]));
+          for (let j = 0; j < 3; j++) { const a = t[j], b = t[(j + 1) % 3]; if (a === b) continue; const e = a < b ? a + "|" + b : b + "|" + a; cnt.set(e, (cnt.get(e) || 0) + 1); }
+        }
+      });
+      for (const [e, n] of cnt) if (n === 1) for (const x of e.split("|")) edgeKeys.add(x);
+    }
+    const near = don.snap > 0 ? seamGrid(Math.floor(don.id / 100)) : null;
+    const snappedKeys = new Set(), openKeys = new Set();
     DS.subs.forEach((dr, di) => {
       const ds = subInfo(dr);
       if (ds.id !== from || !ds.indexCount) return;
@@ -201,6 +246,14 @@ export function mixHair(target, donors) {
           const gv = DS.vmap[sv];
           const v = D.verts.slice(gv * 48, gv * 48 + 48), vd = DV(v);
           { const q = xf([0, 1, 2].map((a) => vd.getFloat32(a * 4, true))); for (let a = 0; a < 3; a++) vd.setFloat32(a * 4, q[a], true); }
+          if (near) {
+            const p = [0, 1, 2].map((a) => vd.getFloat32(a * 4, true)), key = p.map((x) => Math.round(x * 1e4)).join(",");
+            if (edgeKeys.has(key)) {
+              const q = near(p, don.snap);
+              if (q) { const td = DV(T.verts); for (let a = 0; a < 3; a++) { vd.setFloat32(a * 4, q[a], true); vd.setFloat32(20 + a * 4, td.getFloat32(q[3] * 48 + 20 + a * 4, true), true); } snappedKeys.add(key); }
+              else openKeys.add(key);
+            }
+          }
           const sb = new Uint8Array(4);
           for (let j = 0; j < 4; j++) {
             const tb = map[v[16 + j]] ?? 0;
@@ -248,7 +301,9 @@ export function mixHair(target, donors) {
       }
       added += tri.length / 3;
     });
-    if (!added) throw new Error("the donor model has no hairstyle " + from);
+    if (!added) throw new Error("the donor model has no " + (from < 100 ? "hairstyle " : "part ") + from);
+    snapped = snappedKeys.size; open = openKeys.size;
+    if (don.id >= 100) { notes.push(`part ${don.id}${from !== don.id ? " (from its part " + from + ")" : ""}: ${added} triangles, ${matched}/${don.bones.length} bones matched` + (near ? `, ${snapped} seam points joined to your body` + (open ? `, ${open} left as made (nothing of your body close enough)` : "") : "")); continue; }
     notes.push(`hairstyle ${don.id}${from !== don.id ? " (from its style " + from + ")" : ""}: ${added} triangles, ${matched}/${don.bones.length} donor bones matched by name` + (off.some((x) => Math.abs(x) > 1e-4) ? `, moved ${off.map((x) => x.toFixed(2)).join("/")} to fit the head` : ""));
   }
   return { m2: writeM2(T, maxUsed, newVerts), skin: writeSkin(TS), notes };

@@ -3,7 +3,7 @@ import { parseM2, parseSkin, TEX_TYPES } from "./m2.js";
 import { decodeBLP } from "./blp.js";
 import { DB2 } from "./db2.js";
 import { ChrData, paintType } from "./chr.js";
-import { mixHair, skeletonOf, skelBones, hairIdsOf } from "./hair.js";
+import { mixHair, skeletonOf, skelBones, hairIdsOf, geosetIdsOf } from "./hair.js";
 import { Viewer, dataTexture, canvasTexture } from "./viewer.js";
 
 // ---------------------------------------------------------------- helpers
@@ -806,7 +806,7 @@ function donorData(lc, key) {
     const p = (async () => {
       const mode = srcMode(key); if (!mode) throw new Error("that mod folder is gone");
       const m2 = await readLC(lc, mode), skin = await readSkin0(lc, m2, mode);
-      return { m2, skin, bones: await bonesFor(m2, mode), ids: hairIdsOf(skin) };
+      return { m2, skin, bones: await bonesFor(m2, mode), ids: hairIdsOf(skin), all: geosetIdsOf(skin) };
     })();
     donorCache.set(k, p); p.catch(() => donorCache.delete(k));
     if (donorCache.size > 4) donorCache.delete(donorCache.keys().next().value);
@@ -825,9 +825,10 @@ function mixedFor(lc, m2b, skinB, mode = "build") {
       const other = c.model && c.model !== lc; // hairstyle from another race / gender
       if (!other && c.src.toLowerCase() === own.toLowerCase() && (c.from == null || +c.from === +id) && !c.scale && !c.up) continue; // same hairstyle from the same model: nothing to do
       const d = await donorData(other ? c.model : lc, c.src);
-      donors.push({ id: +id, from: c.from != null ? +c.from : +id, m2: d.m2, skin: d.skin, bones: d.bones, fit: c.fit !== false, scale: c.scale || 1, up: c.up || 0, texFid: other ? c.tex : undefined });
+      const part = +id >= 100; // body part (torso, legs, ...): stays where the mod put it, open edges join your body
+      donors.push({ id: +id, from: c.from != null ? +c.from : +id, m2: d.m2, skin: d.skin, bones: d.bones, fit: !part && c.fit !== false, scale: part ? 1 : c.scale || 1, up: part ? 0 : c.up || 0, texFid: other ? c.tex : undefined, snap: part ? (c.snap ?? 3) / 100 : 0 });
     }
-    if (!donors.length) return { m2: m2b, skin: skinB, notes: ["no hairstyle differs from this body's own"] };
+    if (!donors.length) return { m2: m2b, skin: skinB, notes: ["nothing differs from this body's own"] };
     return mixHair({ m2: m2b, skin: skinB, bones: await bonesFor(m2b, mode) }, donors);
   })();
   mixCache = { sig, p }; p.catch(() => { if (mixCache && mixCache.sig === sig) mixCache = null; });
@@ -985,18 +986,72 @@ function hairPanel(P) {
       c ? el("div", { class: "row", title: "Size of the hair around the head (100% = as made)" }, el("span", { class: "note", style: "width:70px" }, `Size ${pct}%`), sizeIn) : null,
       c ? el("div", { class: "row", title: "Moves the hair up or down" }, el("span", { class: "note", style: "width:70px" }, `Height ${up > 0 ? "+" : ""}${Math.round(up * 100)}`), upIn) : null);
   };
-  const n = Object.keys(cfg).length;
+  const n = Object.keys(cfg).filter((k) => isHairId(+k)).length;
   P.append(el("h3", {}, `Hairstyles${n ? ` (${n} replaced)` : ""}`), el("div", { class: "note" },
     `Replace the hairstyle your character has selected (pick it with the Hair Style option above) with a hairstyle from any mod or the original game. ` +
     `"Keep as is" leaves it alone. Shown on the left view; the right view never changes. Build puts it in game.`));
-  if (n) P.append(el("button", { onclick: async () => { if (!confirm("Set every hairstyle back to \"Keep as is\"?")) return; delete S.profile.hair[lc]; mixCache = null; await saveProfile(); refresh(); } }, "Keep all as is"));
+  if (n) P.append(el("button", { onclick: async () => { if (!confirm("Set every hairstyle back to \"Keep as is\"?")) return; for (const k of Object.keys(cfg)) if (isHairId(+k)) delete cfg[k]; if (!Object.keys(cfg).length) delete S.profile.hair[lc]; mixCache = null; await saveProfile(); refresh(); } }, "Keep all as is"));
   if (cur.hairErr) P.append(el("div", { class: "note", style: "color:#f88" }, "Could not mix: " + cur.hairErr));
   else if (cur.hairNotes) P.append(el("div", { class: "note" }, cur.hairNotes.join(" · ")));
   P.append(row(shown));
   // other hairstyles that are replaced: listed by name, click to switch to one
-  const others = Object.keys(cfg).map(Number).filter((id) => id !== shown && ids.includes(id));
+  const others = Object.keys(cfg).map(Number).filter((id) => id !== shown && ids.includes(id) && isHairId(id));
   if (others.length) P.append(el("div", { class: "note", style: "margin-top:4px" }, "Also replaced: ",
     ...others.map((id, k) => el("span", { style: "cursor:pointer;text-decoration:underline", title: "Show this hairstyle", onclick: () => { for (const x of ids) cur.geo.on.delete(x); cur.geo.on.add(id); refresh(); } }, label(id) + (k < others.length - 1 ? ", " : "")))));
+}
+// --- body parts from another mod's model of the same race/gender (stored with the hair: profile.hair[lc][partId], id >= 100)
+const PART_GROUPS = { 4: "Hands (gloves)", 5: "Feet (boots)", 7: "Ears", 8: "Sleeves", 9: "Knees", 10: "Chest flap", 11: "Pants", 12: "Tabard", 13: "Legs / robe", 15: "Cape", 18: "Belt", 20: "Feet", 22: "Torso", 28: "Upper arms" };
+const PART_NOTES = { 2201: "bare", 2202: "under chest armour", 1301: "bare", 501: "bare", 401: "bare" };
+const partLabel = (id) => { const g = Math.floor(id / 100), v = id % 100; return `${PART_GROUPS[g] || "Group " + g} ${v}` + (PART_NOTES[id] ? ` (${PART_NOTES[id]})` : v === 1 ? " (default)" : "") + ` · ${id}`; };
+const showPart = (id) => { for (const x of cur.geo.ids) if (Math.floor(x / 100) === Math.floor(id / 100)) cur.geo.on.delete(x); cur.geo.on.add(id); };
+async function setPart(id, key, from, extra) {
+  const all = S.profile.hair, c = (all[cur.modelLC] ||= {});
+  if (!key) delete c[id]; else { c[id] = { ...(c[id] || {}), src: key, from: from ?? c[id]?.from ?? id, ...(extra || {}) }; for (const k of Object.keys(c[id])) if (c[id][k] === undefined) delete c[id][k]; }
+  if (!Object.keys(c).length) delete all[cur.modelLC];
+  showPart(id);
+  await saveProfile(); refresh();
+}
+function partsPanel(P) {
+  const lc = cur.modelLC; if (!lc || !/^character\//.test(lc)) return;
+  const ids = cur.geo.ids.filter((x) => x >= 100).sort((a, b) => a - b);
+  if (!ids.length) return;
+  const cfg = hairCfg(lc), body = sourceFor(lc, "build");
+  const done = Object.keys(cfg).map(Number).filter((x) => x >= 100);
+  cur.partSel = ids.includes(cur.partSel) ? cur.partSel : ids.includes(2202) ? 2202 : ids[0];
+  const id = cur.partSel, c = cfg[id];
+  const partSel = el("select", { style: "flex:1;min-width:0", title: "Which part of your body to replace" });
+  for (const x of ids) partSel.append(el("option", { value: x, selected: x === id }, partLabel(x) + (cfg[x] ? " · replaced" : "")));
+  partSel.onchange = () => { cur.partSel = +partSel.value; showPart(cur.partSel); refresh(); };
+  const modSel = el("select", { style: "flex:1;min-width:0" });
+  modSel.append(el("option", { value: "" }, "Keep as is"), el("option", { value: "@game", selected: c?.src === "@game" }, "Original game"));
+  for (const d of S.sources.filter((x) => x.files.has(lc))) modSel.append(el("option", { value: d.key, title: d.name, selected: c?.src === d.key }, d.name.split(/[\\›]/).map((x) => x.trim()).slice(-2).join(" › ") + (d === body ? " (your body)" : d.enabled ? "" : " (off)")));
+  const fromSel = el("select", { style: "width:170px", disabled: !c, title: "Which of that model's parts to use" });
+  const fillFrom = async (key, keep) => {
+    fromSel.innerHTML = "";
+    if (!key) { fromSel.append(el("option", { value: "" }, "-")); fromSel.disabled = true; return; }
+    fromSel.append(el("option", { value: "" }, "reading..."));
+    let have; try { have = [...(await donorData(lc, key)).all].filter((x) => Math.floor(x / 100) === Math.floor(id / 100)).sort((a, b) => a - b); } catch { have = []; }
+    fromSel.innerHTML = "";
+    if (!have.length) { fromSel.append(el("option", { value: "" }, "(doesn't have this part)")); fromSel.disabled = true; return; }
+    for (const h of have) fromSel.append(el("option", { value: h, selected: h === keep }, partLabel(h)));
+    if (!have.includes(keep)) fromSel.value = String(have.includes(id) ? id : have[0]);
+    fromSel.disabled = false;
+    return +fromSel.value;
+  };
+  modSel.onchange = async () => { if (!modSel.value) return setPart(id, null); const from = await fillFrom(modSel.value, c?.from ?? id); if (from) setPart(id, modSel.value, from); };
+  fromSel.onchange = () => setPart(id, modSel.value, +fromSel.value);
+  fillFrom(c?.src || "", c?.from ?? id);
+  const snap = c?.snap ?? 3;
+  const snapIn = el("input", { type: "range", min: 0, max: 10, step: 1, value: snap, style: "flex:1", onchange: (ev) => setPart(id, c.src, c.from, { snap: +ev.target.value === 3 ? undefined : +ev.target.value }) });
+  P.append(el("h3", {}, `Body parts${done.length ? ` (${done.length} replaced)` : ""}`),
+    el("div", { class: "note" }, "Use a part from another mod's version of this model on your body, for example the torso it shows under chest armour. Parts ending in 1 are usually the bare version. Shown on the left; Build puts it in game."),
+    el("div", { class: "row" }, partSel),
+    el("div", { class: "row" }, modSel, fromSel),
+    c ? el("div", { class: "row", title: "Open edges of the new part are pulled onto your body's own seam (neck, arms, hips) when they are at most this far apart. 0 = leave as made." },
+      el("span", { class: "note", style: "width:110px" }, `Join seams ${snap}`), snapIn) : null);
+  const others = done.filter((x) => x !== id);
+  if (others.length) P.append(el("div", { class: "note", style: "margin-top:4px" }, "Also replaced: ",
+    ...others.map((x, k) => el("span", { style: "cursor:pointer;text-decoration:underline", onclick: () => { cur.partSel = x; showPart(x); refresh(); } }, partLabel(x) + (k < others.length - 1 ? ", " : "")))));
 }
 async function sideTextures(model, mode) {
   const texs = [];
@@ -1146,7 +1201,7 @@ function renderProps(model, skin) {
         for (const c of o.choices) s.append(el("option", { value: c.id, selected: cur.custom[o.id] === c.id }, `${c.n}${c.name ? " · " + c.name : ""}${c.ok ? "" : " (locked)"}`));
         P.append(el("label", {}, el("span", { style: "width:110px" }, o.name), s));
       }
-      if (cur.geo) hairPanel(P);
+      if (cur.geo) { hairPanel(P); partsPanel(P); }
       P.append(el("label", {}, el("input", { type: "checkbox", checked: cur.slots.underwear !== false, onchange: (ev) => { cur.slots.underwear = ev.target.checked; refresh(); } }), "Underwear"));
     }
     if (cur.char) {
@@ -1937,7 +1992,7 @@ async function build(out) {
         files.delete(lc); lines.push(`K\t\t${lc}`);
         for (const sp of skins) { await api("/api/write", { p: winJoin(S.info.outputDir, sp) }, { method: "POST", body: r.skin }); files.delete(sp); lines.push(`K\t\t${sp}`); }
         hairNotes.push(`${lc}: ${r.notes.join("; ")} (model + ${skins.size} skin files)`);
-      } catch (e) { hairNotes.push(`${lc}: hair mix FAILED, left as is: ${e.message}`); }
+      } catch (e) { hairNotes.push(`${lc}: hair/part mix FAILED, left as is: ${e.message}`); }
     }
     for (const [lc, src] of files) {
       if (src) { lines.push(`L\t${winJoin(src.abs, src.files.get(lc).rel)}\t${lc}`); continue; }
@@ -1956,7 +2011,7 @@ async function build(out) {
     const rep = await checkMappings(null, files);
     out.textContent = `Build done: ${lines.length} files in ${S.info.outputDir}\n` +
       `  new hard links: ${r.linked}, copies: ${r.copied}, unchanged: ${r.unchanged}, removed: ${r.removed}, original game files written: ${fromGame}, swapped textures: ${swapped}\n` +
-      (hairNotes.length ? `  mixed hair:\n    ${hairNotes.join("\n    ")}\n` : "") +
+      (hairNotes.length ? `  mixed hair/parts:\n    ${hairNotes.join("\n    ")}\n` : "") +
       (r.errors && r.errors.length ? `  errors:\n    ${[].concat(r.errors).join("\n    ")}\n` : "") +
       (unknown.length ? `  ${unknown.length} files skipped because the game doesn't know their path (no mapping), e.g. ${unknown.slice(0, 5).join(", ")}\n` : "") +
       "\n" + rep;
