@@ -93,7 +93,7 @@ Why it is split this way: browsers can't read arbitrary disk paths or make hard 
   ```
   Read it defensively: walk the JSON and collect every `"Path"` string. The tool never writes this file (the server refuses to).
 - `LocalState\config\appsettings.GameClients.json` contains the path(s) to `Wow.exe`. Its parent folder is the **product folder** (e.g. `_retail_`, `_classic_`, or a private build like `_forever_`). That folder's parent is the **WoW root** (it holds `Data\` and `.build.info`).
-- **Listfile**: `LocalState\apps\<appId>\mappings\filemapping.txt` (the prototype found it at `apps\704159964\...`; search `apps\` recursively for `filemapping.txt`). It holds `fileId;path` lines for the game build Arctium targets. **Use this as the listfile.** The community listfile (github.com/wowdev/wow-listfile releases, `community-listfile.csv`, CRLF) is a fallback.
+- **Listfile**: Arctium 0.3 wrote `LocalState\apps\<appId>\mappings\filemapping.txt` (`apps\704159964\...`), `fileId;path` lines incl. ~6,900 Forever-only names (`models/creature/unk_exp00_<fid>/...`, e.g. Skyborne female body fid 7478494). **Arctium 0.4 (2026-11-24) leaves that file at 0 bytes** and logs "Internal file mapping". The tool merges: Arctium's file (saved to `filelist\arctium-filemapping.csv` while it has content) or that saved copy, then `data\arctium-0.3-names.csv`, then a user listfile (setting `Listfile`, or `listfile.csv`/`community-listfile.csv` next to the exe), then the downloaded community listfile (github.com/wowdev/wow-listfile `releases/latest/download/community-listfile.csv`, ~150 MB, only on a button press). Output `filelist\merged.csv` + `merged.json` (signature of the inputs; rebuilt only when they change). First name per fid = main name; later names of the same fid are aliases. Lines after `#not-in-arctium` aren't in Arctium's current list; header `#arctium-list-empty` means Arctium has no list (then every built game file gets a mapping line). The community listfile names some Forever files differently (Skyborne = `character/skyborne/female/skybornefemale.m2`), which is why the 0.3 names are bundled and win.
 - Mod folders: each file is matched by its **path relative to the folder root**, case-insensitively. Example: `<ModFolder>\creature\imp\imp.m2` replaces `creature/imp/imp.m2`.
 - Arctium **ignores `.txt` files inside mod folders**. Many mod authors ship a `<model>.txt` with `fid;path` lines next to the model and expect it to work. It does not. A custom file ID only resolves if a **File Mapping** is added in the app (Mods > File Mappings).
 - **Solid bright green body/texture in game = the model references a texture file ID that can't be found** (missing mapping).
@@ -112,7 +112,8 @@ Why it is split this way: browsers can't read arbitrary disk paths or make hard 
 
 | File | Content |
 |---|---|
-| `settings.json` | `{ "WowRoot", "Product", "ModsRoot", "ArctiumState" }` |
+| `settings.json` | `{ "WowRoot", "Product", "ModsRoot", "ArctiumState", "OutputDir", "Listfile" }` |
+| `filelist\` | Saved copy of Arctium's list, downloaded community listfile (+ `.release`), `merged.csv` + `merged.json`. |
 | `profile.json` | `{ version:1, sources:[{path, enabled}] (ordered, top wins), picks:{ lcPath: sourceKey or "@game" }, remap:{ targetLc: {lc, src} }, hair:{ modelLc: { geosetId: {src, from, fit, model?, color?, tex?, scale?, up?, snap?} } } (ids >= 100 are body parts), extraMappings:[paths], imported:true }` |
 | `extra-mappings.txt` | Mapping lines the tool worked out itself (guessed fixes). |
 | `<output>\LoadOrder-mappings.txt` | **Written by Build** into the output folder (kept there by a `K` line): every mapping line needed by the current build. The user adds this one file in Arctium. |
@@ -127,7 +128,7 @@ A **source key** is the mod root's absolute path. Variant subfolders get `root +
 
 ## 5. Local server API
 
-Listen on `127.0.0.1` only. Try ports 8765–8784. Serve `web/` at `/web/...` and redirect `/` to `/web/index.html`. All paths are Windows absolute paths in query parameter `p`.
+Listen on `127.0.0.1` only. **Every request** must have Host `localhost:<port>`/`127.0.0.1:<port>`, an Origin (if any) of the same, and every `/api/` request the header `X-AMM: 1` (the page's `api()` adds it). This blocks other web pages from posting to the helper (text/plain POSTs need no CORS preflight; a custom header does, and the server never approves one). Try ports 8765–8784. Serve `web/` at `/web/...` and redirect `/` to `/web/index.html`. All paths are Windows absolute paths in query parameter `p`.
 
 | Endpoint | Method | Behaviour |
 |---|---|---|
@@ -135,7 +136,9 @@ Listen on `127.0.0.1` only. Try ports 8765–8784. Serve `web/` at `/web/...` an
 | `/api/config` | GET | Raw `appsettings.Mods.json`. |
 | `/api/ls?p=` | GET | `D\tname` lines for folders; `F\tname\tsize` for files (files only under read roots). |
 | `/api/tree?p=` | GET | Recursive file list: `rel/path\tsize` per line, `/` separators. Must be under read roots. |
-| `/api/read?p=[&o=&n=]` | GET | File bytes, or a byte range. `p=FILEMAPPING` is an alias for the Arctium listfile. Open with share ReadWrite+Delete. **The CASC reader calls this thousands of times with ranges, so it has to be fast.** |
+| `/api/listfile` | GET | Builds `filelist\merged.csv` if needed; JSON status `{arctium: ok/empty/missing, arctiumCopy, community, listfile, sources:[{kind,path,lines,added,date}], names, hasBase, download:{state,got,total,error}, url}`. |
+| `/api/listfile/download` | POST | Starts the community listfile download in the background; poll `/api/listfile` for progress. |
+| `/api/read?p=[&o=&n=]` | GET | File bytes, or a byte range. `p=FILEMAPPING` is an alias for the merged file list (`filelist\merged.csv`). Open with share ReadWrite+Delete. **The CASC reader calls this thousands of times with ranges, so it has to be fast.** |
 | `/api/write?p=` | POST body | Write bytes. Writable targets only. **Delete the target first, then write (see 8.1).** |
 | `/api/copy?from=&to=` | POST | Copy (delete target first). |
 | `/api/delete?p=` | POST | Delete a writable file (never the Arctium config). |
@@ -155,7 +158,7 @@ The page also needs `inflate` (zlib) for CASC. The prototype uses the browser's 
 ### 6.1 Startup (`start()` in app.js)
 1. `/api/info`, `/api/config`.
 2. Open CASC with an `io` built from `/api/read` and `/api/ls` (`casc.js`).
-3. Load the listfile (`loadListfile`). Keep only model-related extensions (`.m2 .skin .blp .anim .bone .skel .phys`) because the full list is huge. Build `pathById`, `idByPath`, and a `dirIndex` (folder → m2/skin/blp files).
+3. Load the file list (`loadListfile`): `/api/listfile` first (offers the download when there's no list at all), then the merged list (model files only, filtered by the server). `pathById` = main name per fid, `idByPath` = every name, `dirIndex` = main names per folder, `S.notInArctium`/`S.arctiumListEmpty` for the build's mapping lines. `scanSources` files a mod file that uses an alias under the main name. After the customization tables load, `addCustomRaceNames()` gives a ChrModel body that's in CASC but in no list the name `models/creature/unk_exp00_<fid>/<fid>.m2`.
 4. `loadProfile` (or import from Arctium on first run).
 5. `scanSources` (6.2) and `loadMappings` (6.3).
 

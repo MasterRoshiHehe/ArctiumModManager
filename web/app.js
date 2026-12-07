@@ -28,7 +28,7 @@ const fmtSize = (n) => n > 1048576 ? (n / 1048576).toFixed(1) + " MB" : (n / 102
 
 async function api(path, params = {}, opts = {}) {
   const q = new URLSearchParams(params).toString();
-  const r = await fetch(path + (q ? "?" + q : ""), opts);
+  const r = await fetch(path + (q ? "?" + q : ""), { ...opts, headers: { ...(opts.headers || {}), "X-AMM": "1" } });
   if (!r.ok) throw new Error(`${path}: ${r.status} ${await r.text()}`);
   return r;
 }
@@ -47,6 +47,7 @@ const S = {
   info: null, arctium: null, profile: null, casc: null,
   pathById: new Map(), idByPath: new Map(), dirIndex: new Map(),
   customMap: new Map(), customPaths: new Map(), mappingIssues: [],
+  lf: null, notInArctium: new Set(), arctiumListEmpty: false, // file list status (see loadListfile)
   sources: [], // {abs, name, enabled, files: Map(lc -> {rel,size}), unknown: [] }
   texCache: new Map(),
 };
@@ -77,42 +78,114 @@ async function start() {
   await loadMappings();
   if (S.firstRun) { try { await saveProfile(); } catch {} }
   busy(null);
-  status(`Game ${S.casc.version} · ${S.sources.filter((s) => s.enabled).length} of ${S.sources.length} mod folders on`);
+  status(`Game ${S.casc.version} · ${S.sources.filter((s) => s.enabled).length} of ${S.sources.length} mod folders on · ${fileListSummary()}`);
+  showFileListWarning();
   initViews();
   renderModelList();
   // the customization tables also tell which creature models are really playable races (Skyborne ...): list them once read
-  loadCreatureTables().then(loadChr).then(() => renderModelList()).catch((e) => console.warn("chr tables", e));
+  loadCreatureTables().then(loadChr).then(() => { addCustomRaceNames(); renderModelList(); }).catch((e) => console.warn("chr tables", e));
   // gear list is built when the Gear tab opens (it reads the item tables)
   renderOrderPage();
 }
 
+// ---------------------------------------------------------------- file list (FileDataID <-> game path)
+// The helper merges Arctium's list (or its saved copy), the bundled Forever names and a community listfile into one
+// file (see EnsureFileList in the .cs). An ID can have several names: the first one is its main name (S.pathById);
+// every name finds the ID (S.idByPath). Names after "#not-in-arctium" aren't in Arctium's own list.
 async function loadListfile() {
+  S.lf = await (await api("/api/listfile")).json();
+  if (!S.lf.hasBase) {
+    // no list at all (Arctium 0.4+ and no saved copy): ask before downloading ~150 MB
+    busy(null);
+    const ok = await askDownloadListfile("Arctium's file list is empty (Arctium 0.4 and newer keep it inside the app), and no saved copy or listfile was found. " +
+      "Without a file list the tool can't tell which game file a mod file replaces, so Playable characters and most models stay hidden.");
+    if (ok) S.lf = await (await api("/api/listfile")).json();
+    busy("Reading the game's file list (takes a few seconds)...");
+  }
   const txt = await apiText("/api/read", { p: "FILEMAPPING" });
-  let p = 0;
+  S.pathById.clear(); S.idByPath.clear(); S.dirIndex.clear(); S.notInArctium = new Set();
+  S.arctiumListEmpty = txt.startsWith("#arctium-list-empty");
+  let p = 0, extra = false;
   const n = txt.length;
   while (p < n) {
     let e = txt.indexOf("\n", p); if (e < 0) e = n;
+    if (txt.charCodeAt(p) === 35) { if (txt.startsWith("#not-in-arctium", p)) extra = true; p = e + 1; continue; } // "#"
     const semi = txt.indexOf(";", p);
     if (semi > p && semi < e) {
       let end = e; if (txt.charCodeAt(end - 1) === 13) end--;
-      const c = txt.charCodeAt(end - 1);
-      // keep model-related files only: .m2 .skin .blp .anim .bone .skel .phys
-      if (c === 50 || c === 110 || c === 112 || c === 109 || c === 101 || c === 108 || c === 115) {
-        const path = txt.slice(semi + 1, end).toLowerCase();
-        if (/\.(m2|skin|blp|anim|bone|skel|phys)$/.test(path)) {
-          const fid = +txt.slice(p, semi);
-          S.pathById.set(fid, path); S.idByPath.set(path, fid);
-        }
+      const path = txt.slice(semi + 1, end);
+      const fid = +txt.slice(p, semi);
+      if (!S.idByPath.has(path)) {
+        S.idByPath.set(path, fid);
+        if (!S.pathById.has(fid)) S.pathById.set(fid, path);
+        if (extra) S.notInArctium.add(path);
       }
     }
     p = e + 1;
   }
-  for (const path of S.idByPath.keys()) {
+  for (const [fid, path] of S.pathById) {
     if (!/\.(m2|skin|blp)$/.test(path)) continue;
     const d = dirname(path);
     let a = S.dirIndex.get(d); if (!a) S.dirIndex.set(d, (a = []));
     a.push(path);
   }
+}
+function fileListSummary() {
+  const lf = S.lf || {};
+  const names = { arctium: "Arctium", "arctium-copy": "saved copy of Arctium's list", "forever-names": "Forever names", listfile: "your listfile", community: "community listfile" };
+  const used = (lf.sources || []).filter((x) => x.added > 0).map((x) => names[x.kind] + (x.kind === "arctium" || x.kind === "forever-names" ? "" : ` (${x.date})`));
+  return used.length ? `File list: ${used.join(" + ")}` : "No file list";
+}
+function showFileListWarning() {
+  const lf = S.lf || {};
+  let msg = null;
+  if (!S.pathById.size) msg = "No file list loaded: Playable characters and most models can't be shown. Open Folders > File list to download one.";
+  else if (lf.arctium !== "ok" && !lf.community && !lf.listfile) msg = `Arctium's file list is empty (Arctium 0.4+); using the copy saved on ${lf.arctiumCopy || "?"}. Newer game files are missing until you download the community listfile (Folders > File list).`;
+  if (msg) { S.mappingIssues.push(msg); status(msg); }
+}
+// custom playable races whose body has no name in any list (new Forever races): give them the name Arctium 0.3 used
+function addCustomRaceNames() {
+  if (!CHR) return;
+  let n = 0;
+  for (const fid of CHR.byModelFid.keys()) {
+    if (S.pathById.has(fid) || !S.casc.has(fid)) continue;
+    const path = `models/creature/unk_exp00_${fid}/${fid}.m2`;
+    S.pathById.set(fid, path); S.idByPath.set(path, fid); S.notInArctium.add(path);
+    const d = dirname(path); let a = S.dirIndex.get(d); if (!a) S.dirIndex.set(d, (a = [])); a.push(path);
+    n++;
+  }
+  if (n) console.info(`file list: ${n} unnamed character models got a made-up name`);
+}
+// download dialog with progress; resolves true when a list was downloaded
+function askDownloadListfile(why) {
+  return new Promise((resolve) => {
+    let dlg = $("#ldlg"); if (dlg) dlg.remove();
+    const info = el("div", { class: "note" });
+    const go = el("button", {}, "Download (about 150 MB)");
+    const skip = el("button", { onclick: () => { dlg.remove(); resolve(false); } }, "Not now");
+    go.onclick = async () => {
+      go.disabled = true; skip.disabled = true;
+      try {
+        let st = await (await api("/api/listfile/download", {}, { method: "POST" })).json();
+        while (st.download.state === "running") {
+          const d = st.download;
+          info.textContent = `Downloading... ${fmtSize(d.got)}${d.total > 0 ? " of " + fmtSize(d.total) : ""}`;
+          await new Promise((r) => setTimeout(r, 500));
+          st = await (await api("/api/listfile")).json();
+        }
+        if (st.download.state !== "done") throw new Error(st.download.error || "download failed");
+        info.textContent = "Downloaded. Merging the lists..."; dlg.remove(); resolve(true);
+      } catch (e) { info.textContent = "Download failed: " + e.message + ". You can also download community-listfile.csv yourself and pick it in Folders > File list."; skip.disabled = false; }
+    };
+    dlg = el("div", { id: "ldlg", class: "on" },
+      el("div", { class: "box" },
+        el("div", { style: "font-weight:600;font-size:15px" }, "File list"),
+        el("div", {}, why),
+        el("div", { class: "note" }, `Download the community listfile from ${(S.lf && S.lf.url) || "github.com/wowdev/wow-listfile"} (the official release of the wowdev project; a plain text list, nothing is run). It's saved in the program's filelist folder.`),
+        info,
+        el("div", { class: "row", style: "justify-content:flex-end" }, skip, go)));
+    document.body.append(dlg);
+  });
 }
 
 // ---------------------------------------------------------------- profile + sources
@@ -237,7 +310,10 @@ async function scanSources() {
     const lc = rel.toLowerCase();
     if (/\.(txt|png|rar|zip|7z|json|db|ini|md|jpg)$/i.test(lc) || /(^|\/)thumbs\.db$/.test(lc)) { r.unknown.push(rel); if (lc.endsWith(".txt")) (r.txts ||= []).push(rel); return; }
     // some packs leave out the leading "models/" (creature/unk_exp00_.../x.blp): put them where the game expects them
-    const fixed = !S.idByPath.has(lc) && S.idByPath.has("models/" + lc) ? "models/" + lc : lc;
+    let fixed = !S.idByPath.has(lc) && S.idByPath.has("models/" + lc) ? "models/" + lc : lc;
+    // a file under another name of the same game file (community listfile vs Arctium name) is filed under the main name
+    const fid = S.idByPath.get(fixed), main = fid !== undefined ? S.pathById.get(fid) : undefined;
+    if (main && main !== fixed) { if (r.files.has(main)) return; fixed = main; }
     r.files.set(fixed, { rel, size });
   };
   const scanUnder = async (base) => {
@@ -497,7 +573,8 @@ function modelEntries() {
   // playable characters: always listed
   for (const p of S.idByPath.keys()) {
     const m = /^character\/([a-z]+)\/(male|female)\/\1\2(_hd)?\.m2$/.exec(p);
-    if (m && S.casc.has(S.idByPath.get(p))) add("Playable characters", dirname(p), `${m[1]} ${m[2]}`, p);
+    const fid = m && S.idByPath.get(p);
+    if (m && S.pathById.get(fid) === p && S.casc.has(fid)) add("Playable characters", dirname(p), `${m[1]} ${m[2]}`, p);
   }
   // custom playable races whose body is stored as a creature model (e.g. Skyborne = models/creature/unk_exp00_7478494)
   if (CHR) for (const fid of CHR.byModelFid.keys()) {
@@ -2028,6 +2105,15 @@ async function checkMappings(out, files) {
     if (inBuild(m.path) || S.idByPath.has(m.path)) lines.set(fid, m.path);
     else unused.push(`${fid} -> ${m.path}`);
   }
+  // game files whose name Arctium's own list doesn't have (Arctium 0.4 keeps its list internal, so then: all of them):
+  // a mapping line makes Arctium load them whatever its internal names are
+  let named = 0;
+  for (const lc of files.keys()) {
+    if (!inBuild(lc)) continue;
+    const fid = S.idByPath.get(lc);
+    if (fid === undefined || lines.has(fid) || !(S.arctiumListEmpty || S.notInArctium.has(lc))) continue;
+    lines.set(fid, lc); named++;
+  }
   // scan built models for texture IDs nobody knows
   const models = [...files.entries()].filter(([lc, s]) => lc.endsWith(".m2") && s);
   let n = 0;
@@ -2070,6 +2156,7 @@ async function checkMappings(out, files) {
   const txt = [...lines.entries()].sort((a, b) => a[0] - b[0]).map(([f, p]) => `${f};${p}`).join("\n") + "\n";
   await api("/api/write", { p: winJoin(S.info.outputDir, "LoadOrder-mappings.txt") }, { method: "POST", body: txt });
   const rep = `Mapping file written: ${lines.size} lines -> ${winJoin(S.info.outputDir, "LoadOrder-mappings.txt")}\n` +
+    (named ? `  ${named} of them name game files ${S.arctiumListEmpty ? "(Arctium's own file list is empty, so every built game file gets a line)" : "that Arctium's own file list knows under another name or not at all"}\n` : "") +
     (S.mappingConflicts.length ? `Duplicate IDs (first kept):\n  ${S.mappingConflicts.map((c) => `${c.fid}: kept ${c.kept.path} (${c.kept.origin}), dropped ${c.dropped.path} (${c.dropped.origin})`).join("\n  ")}\n` : "") +
     (problems.length ? `Problems:\n  ${problems.join("\n  ")}\n` : "No missing textures found in your build's models.\n") +
     (unused.length ? `${unused.length} mapping lines left out because their file isn't in your build (that mod is off): ${unused.slice(0, 4).join(", ")}${unused.length > 4 ? ", ..." : ""}\n` : "");
@@ -2118,12 +2205,21 @@ async function openFolders() {
   const m = row("Mods folder (holds your Arctium mod folders, any depth)", info.modsRoot, "Mods folder");
   const a = row("Arctium app data folder (LocalState, holds a config folder)", (info.configFile || "").replace(/\\config\\[^\\]+$/i, ""), "Arctium app data folder");
   const o = row("Build output folder (point Arctium's mod folder here; must be empty or an earlier output, everything in it is replaced on each build)", info.outputDir, "Build output folder");
+  // file list: what's used now, an own listfile, and the community listfile download
+  let lf = S.lf || {}; try { lf = await (await api("/api/listfile")).json(); } catch {}
+  const lfInp = el("input", { type: "text", value: info.listfile || "", placeholder: "optional: full path of a listfile (id;path lines), e.g. C:\\...\\community-listfile.csv" });
+  const arcTxt = lf.arctium === "ok" ? "Arctium's own list is used (a copy is saved in case a later Arctium version empties it)."
+    : `Arctium's own list is ${lf.arctium === "empty" ? "empty (Arctium 0.4+ keeps it inside the app)" : "not found"}${lf.arctiumCopy ? `; using the copy saved on ${lf.arctiumCopy}` : ""}.`;
+  const lfNode = el("div", {},
+    el("div", { style: "font-weight:600;margin-top:4px" }, "File list"),
+    el("div", { class: "note" }, `${arcTxt} Community listfile: ${lf.community ? "downloaded " + lf.community : "not downloaded"}. ${lf.names ? lf.names.toLocaleString() + " model file names in total." : ""}`),
+    el("div", { class: "row" }, lfInp, el("button", { onclick: async () => { dlg.remove(); if (await askDownloadListfile(lf.community ? "Get the newest community listfile (it's updated often)." : "Add the community listfile so newer game files have names.")) location.reload(); } }, lf.community ? "Update community listfile" : "Download community listfile")));
   w.inp.onchange = () => fillProducts(w.inp.value, prod.value);
   await fillProducts(info.wowRoot || "", info.product);
   const save = el("button", { onclick: async () => {
     err.textContent = "Saving...";
     try {
-      const r = await fetch("/api/settings", { method: "POST", body: JSON.stringify({ wowRoot: w.inp.value, modsRoot: m.inp.value, arctiumState: a.inp.value, product: prod.value, outputDir: o.inp.value }) });
+      const r = await fetch("/api/settings", { method: "POST", headers: { "X-AMM": "1" }, body: JSON.stringify({ wowRoot: w.inp.value, modsRoot: m.inp.value, arctiumState: a.inp.value, product: prod.value, outputDir: o.inp.value, listfile: lfInp.value.trim() }) });
       const t = await r.text();
       if (!r.ok) { err.textContent = t || "Couldn't save."; return; }
       err.textContent = "Saved. Reloading..."; setTimeout(() => location.reload(), 300);
@@ -2132,12 +2228,12 @@ async function openFolders() {
   dlg = el("div", { id: "fdlg", class: "on", onclick: (ev) => { if (ev.target === dlg) dlg.remove(); } },
     el("div", { class: "box" },
       el("div", { style: "font-weight:600;font-size:15px" }, "Folders"),
-      w.node, el("div", { class: "row" }, el("span", { class: "note" }, "Game version"), prod), m.node, a.node, o.node, err,
+      w.node, el("div", { class: "row" }, el("span", { class: "note" }, "Game version"), prod), m.node, a.node, o.node, lfNode, err,
       el("div", { class: "row", style: "justify-content:flex-end" }, el("button", { onclick: () => dlg.remove() }, "Cancel"), save)));
   document.body.append(dlg);
 }
 $("#folders").onclick = () => openFolders();
-$("#quit").onclick = async () => { try { await fetch("/api/quit"); } catch {} document.body.innerHTML = "<p style='padding:20px'>Arctium Mod Manager stopped. You can close this tab.</p>"; };
+$("#quit").onclick = async () => { try { await fetch("/api/quit", { headers: { "X-AMM": "1" } }); } catch {} document.body.innerHTML = "<p style='padding:20px'>Arctium Mod Manager stopped. You can close this tab.</p>"; };
 
 window.AS = { openModel };
 start().catch((e) => { busy(null); status("Error: " + e.message); console.error(e); alert("Arctium Mod Manager could not start:\n" + e.message); });

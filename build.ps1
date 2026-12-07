@@ -12,3 +12,4 @@ $out = Join-Path $here 'Arctium Mod Manager.exe'
   "$here\src\ArctiumModManager.cs"
 if ($LASTEXITCODE -ne 0) { throw "Compile failed ($LASTEXITCODE)" }
 Write-Host "Built: $out"
+Write-Host ("SHA256: " + (Get-FileHash -Algorithm SHA256 $out).Hash)
