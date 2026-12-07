@@ -8,3 +8,6 @@ url.txt
 log.txt
 Output/
 backups/
+filelist/
+listfile.csv
+community-listfile.csv

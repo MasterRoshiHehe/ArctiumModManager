@@ -29,7 +29,8 @@ static class App
 {
     const string Name = "Arctium Mod Manager";
     static string AppDir, SettingsFile, OutputDir, BackupDir, ConfigFile, FileMapping, LogFile;
-    static string WowRoot = "", Product = "", ModsRoot = "", ArctiumState = "", OutputSetting = "";
+    static string WowRoot = "", Product = "", ModsRoot = "", ArctiumState = "", OutputSetting = "", ListfileSetting = "";
+    static int Port;
     const string OutputMarker = ".arctium-mod-manager-output";
     static readonly char Sep = Path.DirectorySeparatorChar;
     static volatile bool running = true;
@@ -99,6 +100,7 @@ static class App
             try { listener = new HttpListener(); listener.Prefixes.Add("http://localhost:" + p + "/"); listener.Start(); port = p; break; }
             catch { listener = null; }
         }
+        Port = port;
         if (port == 0) { MessageBox.Show("Could not open a local port (8765-8784).", Name, MessageBoxButtons.OK, MessageBoxIcon.Error); return; }
         Url = "http://localhost:" + port + "/";
         try { File.WriteAllText(Path.Combine(AppDir, "url.txt"), Url); } catch { }
@@ -223,7 +225,7 @@ static class App
             try { s = Json.Deserialize<Dictionary<string, object>>(File.ReadAllText(SettingsFile)); } catch { s = null; }
         }
         Func<string, string> get = k => s != null && s.ContainsKey(k) && s[k] != null ? s[k].ToString() : "";
-        WowRoot = get("WowRoot"); Product = get("Product"); ModsRoot = get("ModsRoot"); ArctiumState = get("ArctiumState"); OutputSetting = get("OutputDir");
+        WowRoot = get("WowRoot"); Product = get("Product"); ModsRoot = get("ModsRoot"); ArctiumState = get("ArctiumState"); OutputSetting = get("OutputDir"); ListfileSetting = get("Listfile");
         if (!setup && WowRoot != "" && ModsRoot != "" && ArctiumState != "") { if (Product == "") Product = "_retail_"; return true; }
         return ShowSetup(true);
     }
@@ -295,7 +297,7 @@ static class App
     static void SaveSettings()
     {
         var o2 = new Dictionary<string, object>();
-        o2["WowRoot"] = WowRoot; o2["Product"] = Product; o2["ModsRoot"] = ModsRoot; o2["ArctiumState"] = ArctiumState; o2["OutputDir"] = OutputSetting;
+        o2["WowRoot"] = WowRoot; o2["Product"] = Product; o2["ModsRoot"] = ModsRoot; o2["ArctiumState"] = ArctiumState; o2["OutputDir"] = OutputSetting; o2["Listfile"] = ListfileSetting;
         File.WriteAllText(SettingsFile, Json.Serialize(o2), new UTF8Encoding(false));
     }
 
@@ -322,7 +324,9 @@ static class App
                 return "Pick an empty folder for the output: every build replaces everything in it.";
             if (odN.Equals(Norm(Path.Combine(AppDir, "Output")), StringComparison.OrdinalIgnoreCase)) odN = null;
         }
-        WowRoot = w; ModsRoot = m; Product = pr;
+        string lf = s != null && s.ContainsKey("listfile") && s["listfile"] != null ? s["listfile"].ToString().Trim().Trim('"') : ListfileSetting;
+        if (lf != "" && !File.Exists(lf)) return "The file list (listfile) doesn't exist: " + lf;
+        WowRoot = w; ModsRoot = m; Product = pr; ListfileSetting = lf;
         string newOut = odN ?? Path.Combine(AppDir, "Output");
         if (!Norm(newOut).Equals(Norm(OutputDir), StringComparison.OrdinalIgnoreCase))
         {
@@ -588,6 +592,7 @@ static class App
         string path = ctx.Request.Url.AbsolutePath;
         try
         {
+            if (!Allowed(ctx, path)) { Text(ctx, 403, "This helper only answers its own window."); Log("refused " + ctx.Request.HttpMethod + " " + path + " (host " + ctx.Request.Headers["Host"] + ", origin " + ctx.Request.Headers["Origin"] + ")"); return; }
             var q = Query(ctx);
             if (path == "/" || path == "/index.html") path = "/web/index.html";
             if (path.StartsWith("/web/"))
@@ -608,7 +613,7 @@ static class App
                     {
                         var o = new Dictionary<string, object>();
                         o["wowRoot"] = WowRoot; o["product"] = Product; o["modsRoot"] = ModsRoot; o["configFile"] = ConfigFile; o["fileMapping"] = FileMapping;
-                        o["appDir"] = AppDir; o["outputDir"] = OutputDir; o["arctiumRunning"] = ArctiumRunning();
+                        o["appDir"] = AppDir; o["outputDir"] = OutputDir; o["arctiumRunning"] = ArctiumRunning(); o["listfile"] = ListfileSetting;
                         Text(ctx, 200, Json.Serialize(o), "application/json"); break;
                     }
                 case "/api/config":
@@ -636,7 +641,7 @@ static class App
                 case "/api/read":
                     {
                         string f = Q(q, "p");
-                        if (f == "FILEMAPPING") f = FileMapping;
+                        if (f == "FILEMAPPING") f = EnsureFileList();
                         if (!Under(f, ReadRoots())) { Text(ctx, 403, "file not allowed"); break; }
                         if (!File.Exists(f)) { Text(ctx, 404, "no such file"); break; }
                         if (Q(q, "o") != "")
@@ -684,6 +689,13 @@ static class App
                     }
                 case "/api/build":
                     Build(ctx); break;
+                case "/api/listfile":
+                    EnsureFileList();
+                    Text(ctx, 200, Json.Serialize(FileListStatus()), "application/json"); break;
+                case "/api/listfile/download":
+                    if (ctx.Request.HttpMethod != "POST") { Text(ctx, 405, "POST only"); break; }
+                    StartListDownload();
+                    Text(ctx, 200, Json.Serialize(FileListStatus()), "application/json"); break;
                 case "/api/pickfolder":
                     Text(ctx, 200, PickFolderForPage(Q(q, "title") == "" ? "Choose a folder" : Q(q, "title"), Q(q, "start")) ?? ""); break;
                 case "/api/products":
@@ -710,6 +722,228 @@ static class App
             Log("error on " + path + ": " + e.Message);
         }
     }
+
+    // ------------------------------------------------------------------ request guard
+    // Only the app's own window may use the helper: a web page open in any browser could otherwise send requests to
+    // localhost (CSRF / DNS rebinding). The page sends an X-AMM header on every /api/ call; browsers never let another
+    // site add a custom header to a cross-site request without a CORS preflight, which this server never approves.
+    static bool Allowed(HttpListenerContext ctx, string path)
+    {
+        string host = (ctx.Request.Headers["Host"] ?? "").ToLowerInvariant();
+        if (host != "localhost:" + Port && host != "127.0.0.1:" + Port) return false;
+        string origin = ctx.Request.Headers["Origin"];
+        if (origin != null && origin != "http://localhost:" + Port && origin != "http://127.0.0.1:" + Port) return false;
+        if (path.StartsWith("/api/") && ctx.Request.Headers["X-AMM"] != "1") return false;
+        return true;
+    }
+
+    // ------------------------------------------------------------------ file list (FileDataID <-> game path)
+    // Arctium 0.3 wrote its full list to apps\704159964\mappings\filemapping.txt. Arctium 0.4 keeps it internal and leaves
+    // that file empty (0 bytes). The tool therefore merges several lists into filelist\merged.csv (model files only):
+    //   1. Arctium's own file, while it still has content (a copy is saved in filelist\ so later Arctium versions can't take it away)
+    //   2. that saved copy, when Arctium's file is empty
+    //   3. data\arctium-0.3-names.csv: Forever-only names from Arctium 0.3 (unk_exp00_... folders, Skyborne ...) that the
+    //      community listfile lacks or names differently; mod packs were made with these names
+    //   4. a listfile you chose in Folders, or listfile.csv / community-listfile.csv next to the exe
+    //   5. the community listfile downloaded from github.com/wowdev/wow-listfile (only when you press the button)
+    // The first name of an ID wins; other names of the same ID stay usable as aliases. Lines after "#not-in-arctium" are
+    // names Arctium's own list doesn't have: the build writes mapping lines for those so Arctium finds them anyway.
+    const string ListfileUrl = "https://github.com/wowdev/wow-listfile/releases/latest/download/community-listfile.csv";
+    static string ListDir() { return Path.Combine(AppDir, "filelist"); }
+    static string MergedList() { return Path.Combine(ListDir(), "merged.csv"); }
+    static string MergedMeta() { return Path.Combine(ListDir(), "merged.json"); }
+    static string ArctiumCopy() { return Path.Combine(ListDir(), "arctium-filemapping.csv"); }
+    static string CommunityList() { return Path.Combine(ListDir(), "community-listfile.csv"); }
+    static string LegacyNames() { return Path.Combine(Path.Combine(AppDir, "data"), "arctium-0.3-names.csv"); }
+    static readonly object listLock = new object();
+    static Dictionary<string, object> listMeta;
+
+    static bool NonEmpty(string f) { try { return f != null && File.Exists(f) && new FileInfo(f).Length > 0; } catch { return false; } }
+
+    // Arctium's list, if it has one: filemapping.txt, or any other big "id;path" file in its mappings folders
+    static string ArctiumList()
+    {
+        if (NonEmpty(FileMapping)) return FileMapping;
+        try
+        {
+            string apps = Path.Combine(ArctiumState, "apps");
+            if (!Directory.Exists(apps)) return null;
+            foreach (string d in Directory.EnumerateDirectories(apps, "mappings", SearchOption.AllDirectories))
+                foreach (string f in Directory.EnumerateFiles(d).OrderByDescending(x => new FileInfo(x).Length))
+                {
+                    if (new FileInfo(f).Length < 1000000) break;
+                    string first; using (var r = new StreamReader(f)) first = r.ReadLine() ?? "";
+                    if (Regex.IsMatch(first, @"^\d+;[^;]+\.[A-Za-z0-9]+$")) return f;
+                }
+        }
+        catch { }
+        return null;
+    }
+
+    static string UserList()
+    {
+        if (ListfileSetting != "" && NonEmpty(ListfileSetting)) return ListfileSetting;
+        foreach (string n in new[] { "listfile.csv", "community-listfile.csv" }) { string f = Path.Combine(AppDir, n); if (NonEmpty(f)) return f; }
+        return null;
+    }
+
+    static string Sig(string f) { var i = new FileInfo(f); return f.ToLowerInvariant() + "|" + i.Length + "|" + i.LastWriteTimeUtc.Ticks; }
+
+    // returns the merged list's path, (re)building it when one of its inputs changed
+    static string EnsureFileList()
+    {
+        lock (listLock)
+        {
+            Directory.CreateDirectory(ListDir());
+            string arc = ArctiumList();
+            // keep a copy of Arctium's list while it has one
+            if (arc != null)
+            {
+                try
+                {
+                    var a = new FileInfo(arc); var c = new FileInfo(ArctiumCopy());
+                    if (!c.Exists || c.Length != a.Length || c.LastWriteTimeUtc != a.LastWriteTimeUtc)
+                    {
+                        string tmp = ArctiumCopy() + ".tmp";
+                        File.Copy(arc, tmp, true); File.SetLastWriteTimeUtc(tmp, a.LastWriteTimeUtc);
+                        if (File.Exists(ArctiumCopy())) File.Delete(ArctiumCopy());
+                        File.Move(tmp, ArctiumCopy());
+                        Log("saved a copy of Arctium's file list (" + a.Length + " bytes)");
+                    }
+                }
+                catch (Exception e) { Log("couldn't copy Arctium's file list: " + e.Message); }
+            }
+            var srcs = new List<string[]>(); // {kind, path}
+            if (arc != null) srcs.Add(new[] { "arctium", arc });
+            else if (NonEmpty(ArctiumCopy())) srcs.Add(new[] { "arctium-copy", ArctiumCopy() });
+            if (NonEmpty(LegacyNames())) srcs.Add(new[] { "forever-names", LegacyNames() });
+            string ul = UserList(); if (ul != null) srcs.Add(new[] { "listfile", ul });
+            if (NonEmpty(CommunityList()) && (ul == null || !Norm(ul).Equals(Norm(CommunityList()), StringComparison.OrdinalIgnoreCase))) srcs.Add(new[] { "community", CommunityList() });
+            string sig = "v1\n" + string.Join("\n", srcs.Select(x => x[0] + "|" + Sig(x[1])));
+            if (listMeta == null && File.Exists(MergedMeta())) { try { listMeta = Json.Deserialize<Dictionary<string, object>>(File.ReadAllText(MergedMeta())); } catch { } }
+            if (listMeta != null && listMeta.ContainsKey("sig") && (listMeta["sig"] as string) == sig && File.Exists(MergedList())) return MergedList();
+
+            var sw = Stopwatch.StartNew();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            var counts = new List<object>();
+            string tmpOut = MergedList() + ".tmp";
+            using (var w = new StreamWriter(tmpOut, false, new UTF8Encoding(false), 1 << 20))
+            {
+                w.NewLine = "\n";
+                w.WriteLine(arc != null ? "#arctium-list" : "#arctium-list-empty");
+                bool marked = arc == null;
+                foreach (var s in srcs)
+                {
+                    if (!marked && s[0] != "arctium") { w.WriteLine("#not-in-arctium"); marked = true; }
+                    int lines = 0, added = 0;
+                    using (var r = new StreamReader(s[1], Encoding.UTF8, true, 1 << 20))
+                    {
+                        string ln;
+                        while ((ln = r.ReadLine()) != null)
+                        {
+                            int semi = ln.IndexOf(';'); if (semi <= 0) continue;
+                            int id = 0, k = 0;
+                            for (; k < semi; k++) { int c = ln[k] - '0'; if (c < 0 || c > 9) break; id = id * 10 + c; }
+                            if (k < semi || id <= 0) continue;
+                            lines++;
+                            int end = ln.IndexOf(';', semi + 1); if (end < 0) end = ln.Length;
+                            while (end > semi + 1 && char.IsWhiteSpace(ln[end - 1])) end--;
+                            if (!IsModelFile(ln, end)) continue; // checked before any copying: most lines are other files
+                            string pth = ln.Substring(semi + 1, end - semi - 1).Replace('\\', '/').ToLowerInvariant();
+                            if (!seen.Add(pth)) continue;
+                            w.Write(id); w.Write(';'); w.WriteLine(pth); added++;
+                        }
+                    }
+                    var cnt = new Dictionary<string, object>();
+                    cnt["kind"] = s[0]; cnt["path"] = s[1]; cnt["lines"] = lines; cnt["added"] = added;
+                    cnt["date"] = new FileInfo(s[1]).LastWriteTime.ToString("yyyy-MM-dd");
+                    if (s[0] == "community") { try { cnt["release"] = File.ReadAllText(CommunityList() + ".release").Trim(); } catch { } }
+                    counts.Add(cnt);
+                }
+            }
+            if (File.Exists(MergedList())) File.Delete(MergedList());
+            File.Move(tmpOut, MergedList());
+            listMeta = new Dictionary<string, object>();
+            listMeta["sig"] = sig; listMeta["sources"] = counts; listMeta["names"] = seen.Count; listMeta["built"] = DateTime.Now.ToString("yyyy-MM-dd HH:mm");
+            File.WriteAllText(MergedMeta(), Json.Serialize(listMeta), new UTF8Encoding(false));
+            Log("file list merged: " + seen.Count + " names from " + srcs.Count + " lists in " + sw.ElapsedMilliseconds + " ms");
+            return MergedList();
+        }
+    }
+
+    static readonly string[] ModelExts = { ".m2", ".skin", ".blp", ".anim", ".bone", ".skel", ".phys" };
+    static bool IsModelFile(string ln, int end)
+    {
+        foreach (string x in ModelExts)
+            if (end >= x.Length && string.Compare(ln, end - x.Length, x, 0, x.Length, StringComparison.OrdinalIgnoreCase) == 0) return true;
+        return false;
+    }
+
+    static Dictionary<string, object> FileListStatus()
+    {
+        var o = new Dictionary<string, object>();
+        string arc = ArctiumList();
+        o["arctium"] = arc != null ? "ok" : File.Exists(FileMapping) ? "empty" : "missing";
+        o["arctiumFile"] = FileMapping;
+        o["arctiumCopy"] = NonEmpty(ArctiumCopy()) ? new FileInfo(ArctiumCopy()).LastWriteTime.ToString("yyyy-MM-dd") : null;
+        o["community"] = NonEmpty(CommunityList()) ? new FileInfo(CommunityList()).LastWriteTime.ToString("yyyy-MM-dd") : null;
+        o["listfile"] = ListfileSetting;
+        o["url"] = ListfileUrl;
+        lock (listLock) { if (listMeta != null && listMeta.ContainsKey("sources")) { o["sources"] = listMeta["sources"]; o["names"] = listMeta["names"]; o["built"] = listMeta["built"]; } }
+        o["hasBase"] = arc != null || NonEmpty(ArctiumCopy()) || UserList() != null || NonEmpty(CommunityList());
+        var d = new Dictionary<string, object>();
+        d["state"] = dlState; d["got"] = dlGot; d["total"] = dlTotal; d["error"] = dlError;
+        o["download"] = d;
+        return o;
+    }
+
+    // download of the community listfile (data only, ~150 MB): started by a button in the window, shown with progress
+    static volatile string dlState = ""; static long dlGot, dlTotal; static string dlError = "";
+    static void StartListDownload()
+    {
+        lock (listLock) { if (dlState == "running") return; dlState = "running"; dlGot = 0; dlTotal = 0; dlError = ""; }
+        new Thread(() =>
+        {
+            string part = CommunityList() + ".part";
+            try
+            {
+                ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072; // TLS 1.2
+                Directory.CreateDirectory(ListDir());
+                // the "latest" link redirects to the release; its name (a date) is kept to show how new the list is
+                string release = "";
+                var head = (HttpWebRequest)WebRequest.Create(ListfileUrl);
+                head.AllowAutoRedirect = false; head.UserAgent = "ArctiumModManager"; head.Method = "GET";
+                string next = ListfileUrl;
+                using (var hr = (HttpWebResponse)head.GetResponse())
+                {
+                    string loc = hr.Headers["Location"];
+                    if (loc != null) { next = loc; var m = Regex.Match(loc, @"/download/([^/]+)/"); if (m.Success) release = m.Groups[1].Value; }
+                }
+                var req = (HttpWebRequest)WebRequest.Create(next);
+                req.UserAgent = "ArctiumModManager";
+                using (var res = (HttpWebResponse)req.GetResponse())
+                using (var input = res.GetResponseStream())
+                using (var fs = new FileStream(part, FileMode.Create, FileAccess.Write))
+                {
+                    dlTotal = res.ContentLength;
+                    var buf = new byte[1 << 16]; int n;
+                    while ((n = input.Read(buf, 0, buf.Length)) > 0) { fs.Write(buf, 0, n); dlGot += n; }
+                }
+                string first; using (var r = new StreamReader(part)) first = r.ReadLine() ?? "";
+                if (!Regex.IsMatch(first, @"^\d+;")) throw new Exception("the downloaded file isn't a listfile");
+                lock (listLock)
+                {
+                    if (File.Exists(CommunityList())) File.Delete(CommunityList());
+                    File.Move(part, CommunityList());
+                    File.WriteAllText(CommunityList() + ".release", release);
+                }
+                Log("community listfile downloaded (" + dlGot + " bytes, release " + release + ")");
+                dlState = "done";
+            }
+            catch (Exception e) { dlError = e.Message; dlState = "failed"; Log("listfile download failed: " + e.Message); try { File.Delete(part); } catch { } }
+        }) { IsBackground = true, Name = "listfile" }.Start();
+    }
+
 
     static readonly object buildLock = new object();
     // body: lines "L<TAB>source file<TAB>relative target" (hard link, or copy if linking fails)
