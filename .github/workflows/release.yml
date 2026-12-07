@@ -1,0 +1,58 @@
+# Builds "Arctium Mod Manager.exe" in public from this repo's source, with the C# compiler that ships with Windows
+# (same command as build.ps1: no packages, no packer, no obfuscation), zips it with the full source and publishes
+# a GitHub release with SHA256 hashes. Run it from the Actions tab (Run workflow) with a version like 1.1.0.
+name: Release
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version (e.g. 1.1.0)"
+        required: true
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build with Windows' csc
+        shell: pwsh
+        run: |
+          $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+          & $csc /nologo /target:winexe /platform:anycpu /optimize+ "/win32icon:src\app.ico" "/out:Arctium Mod Manager.exe" `
+            /r:System.Web.Extensions.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Core.dll src\ArctiumModManager.cs
+          if ($LASTEXITCODE -ne 0) { throw "compile failed" }
+      - name: Package (exe + source, no scripts)
+        shell: pwsh
+        run: |
+          $v = "${{ github.event.inputs.version }}"
+          $name = "ArctiumModManager-$v"
+          New-Item -ItemType Directory "pkg\$name" | Out-Null
+          Copy-Item "Arctium Mod Manager.exe", README.md, HANDOFF.md "pkg\$name\"
+          Copy-Item -Recurse src, web, data "pkg\$name\"
+          Compress-Archive -Path "pkg\$name" -DestinationPath "$name.zip"
+          $h = @("$name.zip", "Arctium Mod Manager.exe") | ForEach-Object { "{0}  {1}" -f (Get-FileHash -Algorithm SHA256 $_).Hash, (Split-Path $_ -Leaf) }
+          $h | Set-Content -Encoding ascii SHA256SUMS.txt
+          $notes = @"
+          Built in public by this workflow from commit ${{ github.sha }} with the C# compiler that ships with Windows (``csc.exe``, .NET Framework 4). No packages, packer or obfuscation. The zip holds the exe and its full source (``src\``, ``web\``, ``data\``).
+
+          **Main change:** works with Arctium 0.4+, which leaves its ``filemapping.txt`` empty (Playable characters were missing). See README > File list.
+
+          **Is this safe?** It's a local tool: it reads your WoW, mods and Arctium folders and writes only in its own folder and the build output folder. It runs a web server on localhost for its own window only. The only internet access is the optional community listfile download from github.com/wowdev/wow-listfile, started by a button. No admin rights, registry, startup entries or telemetry. Details in README > Is this safe?
+
+          An unsigned exe can still get a generic antivirus hit. Compare the hash below, or build it yourself from the source with ``build.ps1``.
+
+          **SHA256**
+          ``````
+          $($h -join "`n")
+          ``````
+          "@
+          $notes -replace '(?m)^          ', '' | Set-Content -Encoding utf8 notes.md
+          Get-Content notes.md
+      - name: Publish release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $v = "${{ github.event.inputs.version }}"
+          gh release create "v$v" "ArctiumModManager-$v.zip" SHA256SUMS.txt --target "${{ github.sha }}" --title "Arctium Mod Manager $v" --notes-file notes.md
