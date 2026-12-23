@@ -15,6 +15,18 @@ function chunks(u8) {
 
 const u32list = (c) => { if (!c) return []; const dv = new DataView(c.buffer, c.byteOffset, c.byteLength); const a = []; for (let i = 0; i + 4 <= c.length; i += 4) a.push(dv.getUint32(i, true)); return a; };
 
+// AFID: { u16 animId, u16 subAnimId, u32 fileDataId } per .anim file
+const animList = (c) => { if (!c) return []; const dv = new DataView(c.buffer, c.byteOffset, c.byteLength); const a = []; for (let i = 0; i + 8 <= c.length; i += 8) a.push({ anim: dv.getUint16(i, true), sub: dv.getUint16(i + 2, true), fid: dv.getUint32(i + 4, true) }); return a; };
+
+// File references of a model without parsing its mesh: for build checks. head = the first 8+0x48 bytes or more,
+// tail = the chunks after MD21 (or null). Returns null for legacy MD20 models (no file IDs).
+export function m2Refs(head, tail) {
+  if (String.fromCharCode(head[0], head[1], head[2], head[3]) !== "MD21") return null;
+  const hd = new DataView(head.buffer, head.byteOffset, head.byteLength);
+  const ch = tail ? chunks(tail) : {};
+  return { numSkins: hd.getUint32(8 + 0x44, true), numVerts: hd.getUint32(8 + 0x3c, true), skinFids: u32list(ch.SFID), animFiles: animList(ch.AFID), boneFileFids: u32list(ch.BFID), skelFid: ch.SKID ? u32list(ch.SKID)[0] : 0, txid: u32list(ch.TXID) };
+}
+
 export function parseM2(u8) {
   let md, ch = {};
   const magic = String.fromCharCode(u8[0], u8[1], u8[2], u8[3]);
@@ -57,7 +69,7 @@ export function parseM2(u8) {
 
   return {
     version, name, numSkins, pos, nrm, uv, uv2, textures, materials, textureLookup, replaceableLookup,
-    skinFids: u32list(ch.SFID), boneFileFids: u32list(ch.BFID), chunks: Object.keys(ch),
+    skinFids: u32list(ch.SFID), boneFileFids: u32list(ch.BFID), animFiles: animList(ch.AFID), chunks: Object.keys(ch),
   };
 }
 
@@ -69,11 +81,19 @@ export function parseSkin(u8) {
   const [nvi, ovi] = arr(4), [ni, oi] = arr(12), [ns, os] = arr(28), [nb, ob] = arr(36);
   const vmap = new Uint16Array(nvi); for (let i = 0; i < nvi; i++) vmap[i] = dv.getUint16(ovi + i * 2, true);
   const tri = new Uint16Array(ni); for (let i = 0; i < ni; i++) tri[i] = dv.getUint16(oi + i * 2, true);
+  // Some exported skins store a wrapped u16 start (level 0) past 65535: when the running sum of the counts has the same
+  // low 16 bits as the stored start, the running sum is the real start.
   const submeshes = [];
+  let vSum = 0, iSum = 0;
   for (let i = 0; i < ns; i++) {
     const o = os + i * 48;
     const level = dv.getUint16(o + 2, true);
-    submeshes.push({ id: dv.getUint16(o, true), level, vertexStart: dv.getUint16(o + 4, true) + (level << 16), vertexCount: dv.getUint16(o + 6, true), indexStart: dv.getUint16(o + 8, true) + (level << 16), indexCount: dv.getUint16(o + 10, true) });
+    let vertexStart = dv.getUint16(o + 4, true) + (level << 16), indexStart = dv.getUint16(o + 8, true) + (level << 16);
+    const vertexCount = dv.getUint16(o + 6, true), indexCount = dv.getUint16(o + 10, true);
+    if (vertexStart !== vSum && (vSum & 0xffff) === (vertexStart & 0xffff)) vertexStart = vSum;
+    if (indexStart !== iSum && (iSum & 0xffff) === (indexStart & 0xffff)) indexStart = iSum;
+    submeshes.push({ id: dv.getUint16(o, true), level, vertexStart, vertexCount, indexStart, indexCount });
+    vSum = vertexStart + vertexCount; iSum = indexStart + indexCount;
   }
   const batches = [];
   for (let i = 0; i < nb; i++) {

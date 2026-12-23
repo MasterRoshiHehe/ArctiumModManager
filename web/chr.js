@@ -3,6 +3,7 @@
 // ChrModelTextureLayer says which texture type each target paints, in which order, with which blend and on which body sections.
 import { DB2 } from "./db2.js";
 
+const SKINNED_FID = 3460183; // dbfilesclient/chrcustomizationskinnedmodel.db2
 const FIDS = { model: 3384313, option: 3384247, choice: 3450554, element: 3512765, material: 3459652, layer: 3548976, sections: 1360263, layouts: 1360262, geoset: 3456171, req: 3450453, tfd: 982459 };
 // Class filter for customization choices: 0 = show choices of every class, or a class bit (e.g. 1 << 3 = rogue).
 const CLASS_BIT = 0;
@@ -11,6 +12,8 @@ export class ChrData {
   async load(readFid, cr) {
     const t = {};
     await Promise.all(Object.entries(FIDS).map(async ([k, f]) => { t[k] = new DB2(await readFid(f)); }));
+    // ChrCustomizationSkinnedModel: [CollectionsFileDataID, GeosetType, GeosetID, ...] (e.g. Skyborne eyebrows/feathers)
+    try { t.skinned = new DB2(await readFid(SKINNED_FID)); } catch (e) { console.warn("ChrCustomizationSkinnedModel", e); }
     this.t = t;
     // model file -> ChrModel (through CreatureDisplayInfo/CreatureModelData from the creature tables)
     this.byModelFid = new Map();
@@ -33,6 +36,15 @@ export class ChrData {
     return this;
   }
   modelFor(fid) { return this.byModelFid.get(fid); }
+  // every skinned model file (eyebrows, feathers, ...) the customization options of a ChrModel can show
+  skinnedFids(cmId) {
+    const out = new Set();
+    if (!this.t.skinned) return out;
+    for (const o of this.optsByModel.get(cmId) || []) for (const c of this.choicesByOpt.get(o.id) || []) for (const e of this.elemsByChoice.get(c.id) || []) {
+      const k = e.v[3] && this.t.skinned.get(e.v[3]); if (k && k.v[0]) out.add(k.v[0]);
+    }
+    return out;
+  }
   options(cmId) {
     return (this.optsByModel.get(cmId) || []).map((o) => ({
       id: o.id, name: this.t.option.str(o, 0) || "Option " + o.id,
@@ -72,10 +84,11 @@ export class ChrData {
     const layerDefs = t.layer.rows.filter((r) => r.rel === layoutId);
     const chosen = new Set(Object.values(sel));
     const optOf = new Map(Object.entries(sel).map(([o, c]) => [c, +o]));
-    const layers = [], geosets = [];
+    const layers = [], geosets = [], skinned = [];
     for (const c of chosen) for (const e of this.elemsByChoice.get(c) || []) {
       if (e.v[1] && !chosen.has(e.v[1])) continue;
       if (e.v[2]) { const g = t.geoset.get(e.v[2]); if (g) geosets.push({ type: g.v[0], id: g.v[1] }); }
+      if (e.v[3] && t.skinned) { const k = t.skinned.get(e.v[3]); if (k && k.v[0]) skinned.push({ fid: k.v[0], type: k.v[1], id: k.v[2] }); }
       if (e.v[4]) {
         const mt = t.material.get(e.v[4]); if (!mt) continue;
         const fid = this.tex.get(mt.v[1]); if (!fid) continue;
@@ -83,7 +96,7 @@ export class ChrData {
       }
     }
     layers.sort((a, b) => a.layer - b.layer);
-    return { layout, layers, geosets };
+    return { layout, layers, geosets, skinned };
   }
 }
 

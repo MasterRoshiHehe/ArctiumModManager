@@ -38,11 +38,13 @@ export class Viewer {
     if (v.root) { v.scene.remove(v.root); v.root.traverse((o) => { if (o.geometry) o.geometry.dispose(); if (o.material) o.material.dispose(); }); v.root = null; }
   }
   // model: parsed M2; skin: parsed skin; texFor(textureIndex) -> THREE.Texture|null; visible(submeshId) -> bool
-  setModel(i, model, skin, texFor, visible) {
-    this.clear(i);
+  // add = true puts the model next to the one already shown (skinned parts like eyebrows/feathers share its space)
+  setModel(i, model, skin, texFor, visible, add = false) {
     const v = this.views[i];
-    const root = new THREE.Group();
-    root.rotation.x = -Math.PI / 2; // WoW is Z-up
+    if (!add || !v.root) this.clear(i);
+    const adding = !!v.root;
+    const root = adding ? v.root : new THREE.Group();
+    if (!adding) root.rotation.x = -Math.PI / 2; // WoW is Z-up
     const pos = new THREE.BufferAttribute(model.pos, 3), nrm = new THREE.BufferAttribute(model.nrm, 3), uv = new THREE.BufferAttribute(model.uv, 2);
     // global vertex buffer remapped through skin vertex list
     const nv = skin.vmap.length;
@@ -82,6 +84,7 @@ export class Viewer {
       g.computeBoundingBox(); box.union(g.boundingBox);
     }
     // bounding box excludes hidden parts; fall back to all verts
+    if (adding) { if (!box.isEmpty() && v.box) v.box.union(box); return v.box; }
     if (box.isEmpty()) { const g = new THREE.BufferGeometry(); g.setAttribute("position", new THREE.BufferAttribute(p, 3)); g.computeBoundingBox(); box.copy(g.boundingBox); }
     v.scene.add(root); v.root = root; v.box = box;
     return box;

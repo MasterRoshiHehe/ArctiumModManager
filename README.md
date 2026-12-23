@@ -30,6 +30,18 @@ Put the folder on the **same drive as your mod folders**, so Build can use hard 
 
 Bright green body/item in game = a texture with an unknown file ID. Build checks for this and reports it.
 
+Build also checks that every modded model comes with its own skin files (`.skin`, LOD skins included). A model drawn with the game's skins can crash the game or look wrong (for example a succubus mod whose LOD skins had names the file list didn't know). What Build does about it, all shown at the top of its report:
+- Mod files named after their file ID (wow.export names like `models/unknown/unk_exp00_7845092/7845092.m2`, `..._skin_color_<id>.blp`) and skins/anims named after their model (`succubus_lod01.skin`) are placed from the IDs the mod's own model lists. The lines are added to `extra-mappings.txt`.
+- Skins a model still lacks are filled with a copy of the mod's own skin.
+- A model that ships no skins and whose vertex count differs from the game's is left out (the game's model is used).
+- Files that still can't be placed are listed per mod.
+
+Switching a mod off also removes the per-file picks that use it (picks otherwise keep its files in the build). Picks made later from a switched-off mod still work. The Load order tab has a button to remove leftover picks from switched-off mods.
+
+After starting the game, Arctium's console says `Loaded N modded files`. The build report says what N should be close to; a much lower N means files under names Arctium doesn't know.
+
+The Models tab shows skinned parts (separate models some races use for eyebrows, feathers and so on) together with the body, and says which mod or the game each comes from.
+
 ## File list (Arctium 0.4 and newer)
 
 To know which game file a mod file replaces, the tool needs a file list (`FileDataID;path` lines). Arctium 0.3 kept one in `LocalState\apps\704159964\mappings\filemapping.txt`; **Arctium 0.4 leaves that file empty** and keeps its list inside the app. Without a list, Playable characters and most models disappear.

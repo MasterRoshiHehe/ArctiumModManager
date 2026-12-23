@@ -194,8 +194,12 @@ Conflicts are listed on the order page. The result is `customMap` (fid → path)
 
 ### 7.1 Planning (`plan()`)
 - For each enabled source and each file: resolve with `sourceFor(lc,"build")`. Files whose path the game doesn't know (no listfile entry, no custom mapping) are **skipped and reported**, because Arctium can't place them.
-- Add explicit picks. `"@game"` picks are written from CASC so they override.
+- Add explicit picks. `"@game"` picks are written from CASC so they override. Unknown paths from picks are skipped too.
+- **Placing unknown files** (`guessMappings`): before giving up on unknown paths, the plan derives IDs from the mod itself: basename `<fid>.m2`, textures ending `_<fid>.blp` or `<fid>.blp` (wow.export placeholder names, only for IDs CASC has and the listfile names with the same extension or not at all); skins/anims named after a model in the same folder, using that mod model's `SFID` (index < numSkinProfiles: `<stem>NN.skin`, then `<stem>_lodNN.skin`) and `AFID` (`<stem>AAAA-SS.anim`); new texture IDs from its `TXID` (a texture named after the ID, or the only unknown `.blp` next to it). Guesses go to `extra-mappings.txt`, mappings reload, and the plan runs once more.
+- **Model sets** (`checkModelSets`): for each built mod `.m2`, every `SFID` skin the game has must come from the same mod. Missing ones are filled with a hard link of the mod's own skin (a full skin works for every LOD; `plan().fills`, always given a mapping line). A model with no skin of its own is left out (set to the game) when its vertex count differs from the game model's. Why: Wow.exe crashed (ACCESS_VIOLATION) drawing a mod's succubus `.m2` with the game's LOD skins; Skyborne eyebrows/feathers (skinned model 7845092) stayed 10 cm low when only the body was placed.
+- Character models whose race uses skinned models (`ChrCustomizationSkinnedModel`, fid 3460183: `[CollectionsFileDataID, GeosetType, GeosetID, ...]`, linked from `ChrCustomizationElement` v[3]) get a note when none of them comes from the body's mod.
 - Remaps are processed separately.
+- Picks pointing at a switched-off source are dropped when that source is switched off (`dropPicksOf`). Picks set later from an off source are intentional and stay.
 
 ### 7.2 Build body (`/api/build`)
 The page sends lines:
@@ -235,6 +239,7 @@ Files in `Output\` are **hard links to the user's mod files**. Writing into an e
 - **Bones**: either inside the m2, or (newer character models) in a `.skel` via `SKID`. The skel has `SKB1` (bones), and `SKPD` names a parent skel fid at offset 8. Follow the chain.
 - `.skin` (header `SKIN`): arrays at offsets 4 vertex map (u16), 12 indices (u16), 20 bone bytes (4 per vertex), 28 submeshes (48 bytes each), 36 batches (24 bytes each); 44 boneCountMax; 48 shadow batches.
 - **Submesh index start**: real start = `indexStart + (level << 16)`. `vertexStart` gets **no** level offset.
+- Some exported skins store a wrapped u16 start at level 0. `parseSkin` uses the running sum of the counts when its low 16 bits equal the stored start.
 - Per-vertex bone bytes in the skin index into `boneCombos[submesh.boneComboIndex + i]`. Vertex boneIdx in the m2 are global bone indexes (verified).
 - A skin's vertex map can address at most 65535 vertices.
 
@@ -352,5 +357,6 @@ The UI shows hair choices as "Style N · Name" from `chr.hairNames(chrModelId)` 
 - Animations aren't played; models show in bind pose.
 - Item models (shoulders, helmets) preview as models, but not attached to the character.
 - Hair mixing only works between versions of the **same** body model (same skeleton family).
-- The mapping guess only handles the "exactly one new .blp in the same folder" case.
+- Mapping guesses only cover the name patterns in 7.1; `.bone` files are never guessed.
+- Skinned parts show in the preview but can't be mixed or picked separately from the Models tab yet.
 - No undo history except `profile.json` itself (make a copy before experimenting).

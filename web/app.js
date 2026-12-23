@@ -1,5 +1,5 @@
 import { Casc } from "./casc.js";
-import { parseM2, parseSkin, TEX_TYPES } from "./m2.js";
+import { parseM2, parseSkin, m2Refs, TEX_TYPES } from "./m2.js";
 import { decodeBLP } from "./blp.js";
 import { DB2 } from "./db2.js";
 import { ChrData, paintType } from "./chr.js";
@@ -1183,9 +1183,22 @@ async function refresh(first = false) {
     if (seq !== refreshSeq) return;
     hide2D(i);
     const box = V.setModel(i, x.model, x.skin, (ti) => texs[ti] || null, (id) => geoOn(i, id));
+    // skinned parts (separate models the customization options add, e.g. Skyborne eyebrows/feathers)
+    const parts = await skinnedParts(sides[i]);
+    if (seq !== refreshSeq) return;
+    const partNotes = [];
+    for (const p of parts) {
+      const from = p.src ? "from " + p.src.name : "game file";
+      if (p.error) { partNotes.push(`skinned model ${p.fid}: ${p.error}`); continue; }
+      const ptx = await sideTextures(p.model, sides[i]);
+      if (seq !== refreshSeq) return;
+      const subIds = new Set(p.skin.submeshes.map((m) => m.id)), any = [...p.ids].some((id) => subIds.has(id)), types = new Set([...p.ids].map((id) => Math.floor(id / 100)));
+      V.setModel(i, p.model, p.skin, (ti) => ptx[ti] || null, (id) => p.ids.has(id) || (!any && types.has(Math.floor(id / 100))), true);
+      partNotes.push(`skinned model ${p.fid} ${from}`);
+    }
     if (!cur.framed) { V.frame(box); cur.framed = true; }
     const src = sourceFor(cur.modelLC, sides[i]);
-    msgs[i].textContent = `${basename(cur.modelLC)} · ${src ? "from " + src.name : "game file"}${x.mixed ? " + mixed hair" : ""} · ${x.model.pos.length / 3} vertices`;
+    msgs[i].textContent = `${basename(cur.modelLC)} · ${src ? "from " + src.name : "game file"}${x.mixed ? " + mixed hair" : ""} · ${x.model.pos.length / 3} vertices` + (partNotes.length ? " · " + partNotes.join("; ") : "");
     const used = new Set(x.skin.batches.filter((b) => { const sm = x.skin.submeshes[b.submesh]; return sm && geoOn(i, sm.id); }).map((b) => x.model.textureLookup[b.textureCombo]));
     texs.errors = (texs.errors || []).filter((e) => used.has(+/^texture (\d+)/.exec(e)[1]));
     if (texs.errors.length) { msgs[i].textContent += ` · ${texs.errors.length} texture(s) missing: ` + texs.errors.join("; "); console.warn("textures", texs.errors); }
@@ -1194,6 +1207,23 @@ async function refresh(first = false) {
   cur.modelA = loaded[0].error ? first0?.model : loaded[0].model;
   cur.skinA = loaded[0].error ? first0?.skin : loaded[0].skin;
   renderProps(cur.modelA, cur.skinA);
+}
+// Skinned models chosen by the current customization (ChrCustomizationSkinnedModel), grouped by file:
+// [{ fid, ids: Set(submesh ids), model, skin, src } | { fid, error }]
+async function skinnedParts(mode) {
+  if (!cur.cm || !CHR || !cur.custom) return [];
+  const byFid = new Map();
+  for (const k of CHR.resolve(cur.cm, cur.custom).skinned || []) { if (!byFid.has(k.fid)) byFid.set(k.fid, new Set()); byFid.get(k.fid).add(k.type * 100 + k.id); }
+  const out = [];
+  for (const [fid, ids] of byFid) {
+    const lc = lcForFid(fid), src = lc ? sourceFor(lc, modelMode(mode)) : null;
+    try {
+      const m2b = await readFid(fid, modelMode(mode)), model = parseM2(m2b);
+      if (!model.skinFids[0]) throw new Error("no skin file listed");
+      out.push({ fid, ids, model, skin: parseSkin(await readFid(model.skinFids[0], modelMode(mode))), src });
+    } catch (e) { out.push({ fid, error: e?.message || String(e) }); }
+  }
+  return out;
 }
 function hide2D(i) { $(i ? "#tB" : "#tA").style.display = "none"; }
 async function show2D(i, lc, mode) {
@@ -1348,6 +1378,12 @@ function fileRow(lc, after) {
   for (const s of provs) sel.append(el("option", { value: s.key, selected: pick && pick.toLowerCase() === s.key.toLowerCase() }, s.name + (s.enabled ? "" : " (off)")));
   const name = el("div", { class: "note", style: "cursor:pointer", title: lc, onclick: () => { cur.texLC = lc; if (lc.endsWith(".blp")) { show2D(0, lc, modeFromSelect($("#srcA"))); show2D(1, lc, modeFromSelect($("#srcB"))); } } }, basename(lc) + (S.idByPath.has(lc) ? "" : S.customPaths.has(lc) ? " (custom ID)" : " (unknown to game)"));
   return el("div", { style: "margin:4px 0" }, name, sel);
+}
+// switching a mod off also drops the per-file picks that use it, or they would keep its files in the build
+function dropPicksOf(src) {
+  let n = 0;
+  for (const [lc, v] of Object.entries(S.profile.picks)) if (v !== "@game" && v.toLowerCase() === src.key.toLowerCase()) { setPick(lc, null); n++; }
+  return n;
 }
 function setPick(lc, v) { S.gearCache = null; if (v) S.profile.picks[lc] = v; else delete S.profile.picks[lc]; }
 async function useVersion(s, lcs) {
@@ -1964,7 +2000,7 @@ function renderOrderPage() {
     const c = conflictsOf(s);
     const tr = el("tr", { class: (s.enabled ? "" : "off") + (S.orderSel === s ? " cur" : "") });
     tr.append(
-      el("td", {}, el("input", { type: "checkbox", checked: s.enabled, onchange: async (ev) => { s.enabled = ev.target.checked; await afterOrderChange(); } })),
+      el("td", {}, el("input", { type: "checkbox", checked: s.enabled, onchange: async (ev) => { s.enabled = ev.target.checked; const n = s.enabled ? 0 : dropPicksOf(s); await afterOrderChange(); if (n) status(`${s.name} switched off; ${n} per-file pick(s) that used it were removed · press Build to apply`); } })),
       el("td", {}, String(i + 1)),
       el("td", { style: "cursor:pointer", onclick: () => { S.orderSel = s; renderOrderPage(); } }, s.name, s.isNew ? el("span", { class: "pill warn", style: "margin-left:6px" }, "new") : null, s.missing ? el("span", { class: "pill", style: "margin-left:6px" }, "folder not found") : null),
       el("td", {}, String(s.files.size)),
@@ -1985,8 +2021,10 @@ function renderOrderPage() {
   if (!picks.length) pc.append(el("div", { class: "note" }, "None yet. Set them on the Models or Items tab."));
   else {
     const t = el("table");
-    for (const [lc, v] of picks.sort()) t.append(el("tr", {}, el("td", {}, lc), el("td", {}, v === "@game" ? "Original game" : srcName(v)), el("td", {}, el("button", { onclick: async () => { setPick(lc, null); await saveProfile(); renderOrderPage(); } }, "Remove"))));
-    pc.append(el("button", { style: "margin-bottom:6px", onclick: async () => { S.profile.picks = {}; await saveProfile(); renderOrderPage(); } }, "Remove all picks"), t);
+    for (const [lc, v] of picks.sort()) t.append(el("tr", {}, el("td", {}, lc), el("td", {}, v === "@game" ? "Original game" : srcName(v) + (S.sources.some((x) => x.key.toLowerCase() === v.toLowerCase() && !x.enabled) ? " (off, still built)" : "")), el("td", {}, el("button", { onclick: async () => { setPick(lc, null); await saveProfile(); renderOrderPage(); } }, "Remove"))));
+    const offSrc = S.sources.filter((x) => !x.enabled && picks.some(([, v]) => v !== "@game" && v.toLowerCase() === x.key.toLowerCase()));
+    pc.append(el("button", { style: "margin-bottom:6px", onclick: async () => { S.profile.picks = {}; await saveProfile(); renderOrderPage(); } }, "Remove all picks"),
+      offSrc.length ? el("button", { style: "margin:0 0 6px 6px", title: "Picks keep a switched-off mod's files in the build", onclick: async () => { for (const x of offSrc) dropPicksOf(x); await saveProfile(); renderOrderPage(); } }, "Remove picks from switched-off mods") : null, t);
   }
   P.append(pc);
 
@@ -2025,29 +2063,154 @@ function conflictCard(s) {
   return card;
 }
 
-async function plan() {
-  // lc -> source; files picked as "@game" are written from the game data
-  const files = new Map();
-  const unknown = [];
+// ---------------------------------------------------------------- build plan
+const pad = (n, w) => String(n).padStart(w, "0");
+const fidOf = (lc) => S.customPaths.get(lc) ?? S.idByPath.get(lc);
+const m2RefCache = new Map(); // abs|size -> file references of a mod's model (or null)
+async function modM2Refs(src, lc) {
+  const f = src.files.get(lc); if (!f) return null;
+  const abs = winJoin(src.abs, f.rel), key = abs + "|" + f.size;
+  if (m2RefCache.has(key)) return m2RefCache.get(key);
+  let r = null;
+  try {
+    const head = await apiBytes("/api/read", { p: abs, o: 0, n: Math.min(f.size, 8 + 0x50) });
+    if (head.length >= 8 + 0x48 && String.fromCharCode(...head.subarray(0, 4)) === "MD21") {
+      const sz = new DataView(head.buffer, head.byteOffset, head.byteLength).getUint32(4, true);
+      const tail = 8 + sz < f.size ? await apiBytes("/api/read", { p: abs, o: 8 + sz, n: f.size - 8 - sz }) : null;
+      r = m2Refs(head, tail);
+    }
+  } catch {}
+  m2RefCache.set(key, r);
+  return r;
+}
+// Mod files whose path the game doesn't know, but whose file ID can be told from the mod itself:
+//  - wow.export placeholder names carry the ID: models/unknown/unk_exp00_7845092/7845092.m2, ..._skin_color_<id>.blp
+//  - skins and anims are named after their model (succubus_lod01.skin, 7478494_lod01.skin, x0060-00.anim) and the
+//    mod's own .m2 lists their IDs in order (SFID: skins, then LOD skins; AFID: anim id + sub id)
+// Returns [[fid, path]] for IDs the game has and no mapping names yet.
+async function guessMappings(unknown) {
+  const out = new Map();
+  const take = (fid, lc) => { if (!fid || out.has(fid) || S.customMap.has(fid) || !S.casc.has(fid)) return; out.set(fid, lc); };
+  for (const [src, lcs] of unknown) {
+    const set = new Set(lcs);
+    for (const lc of lcs) {
+      const b = basename(lc); let m;
+      if ((m = /^(\d+)\.m2$/.exec(b))) { const k = S.pathById.get(+m[1]); if (!k || k.endsWith(".m2")) take(+m[1], lc); }
+      else if ((m = /(?:^|_)(\d{5,})\.blp$/.exec(b))) { const k = S.pathById.get(+m[1]); if (!k || k.endsWith(".blp")) take(+m[1], lc); }
+    }
+    const dirs = new Set(lcs.map(dirname));
+    for (const lc of src.files.keys()) {
+      if (!lc.endsWith(".m2") || !dirs.has(dirname(lc))) continue;
+      const r = await modM2Refs(src, lc); if (!r) continue;
+      const stem = lc.slice(0, -3);
+      r.skinFids.forEach((fid, i) => { const n = i < r.numSkins ? `${stem}${pad(i, 2)}.skin` : `${stem}_lod${pad(i - r.numSkins + 1, 2)}.skin`; if (set.has(n)) take(fid, n); });
+      for (const x of r.animFiles) { const n = `${stem}${pad(x.anim, 4)}-${pad(x.sub, 2)}.anim`; if (set.has(n)) take(x.fid, n); }
+      // new texture IDs (not in the game) the model uses: a texture of the mod next to it, named after the ID or the only one
+      const blps = lcs.filter((u) => u.endsWith(".blp") && dirname(u) === dirname(lc));
+      for (const fid of r.txid) {
+        if (!fid || out.has(fid) || S.casc.has(fid) || S.customMap.has(fid) || S.pathById.has(fid)) continue;
+        const used = new Set(out.values()), left = blps.filter((u) => !used.has(u));
+        const g = left.find((u) => basename(u) === fid + ".blp" || basename(u).endsWith("_" + fid + ".blp")) || (left.length === 1 ? left[0] : null);
+        if (g) out.set(fid, g);
+      }
+    }
+  }
+  return [...out.entries()];
+}
+// lc -> source; files picked as "@game" are written from the game data.
+// unknown: source -> files skipped because the game doesn't know their path. setNotes: model sets left out.
+async function plan(guessed = null) {
+  const files = new Map(), unknown = new Map(), seen = new Set();
+  const addUnknown = (src, lc) => { if (!unknown.has(src)) unknown.set(src, []); if (!unknown.get(src).includes(lc)) unknown.get(src).push(lc); };
   for (const s of S.sources) if (s.enabled) for (const lc of s.files.keys()) {
-    if (files.has(lc)) continue;
+    if (seen.has(lc)) continue; seen.add(lc);
     const src = sourceFor(lc, "build");
     if (!src) { files.set(lc, null); continue; }
-    if (!isGamePath(lc)) { if (!unknown.includes(lc)) unknown.push(lc); continue; }
+    if (!isGamePath(lc)) { addUnknown(src, lc); continue; }
     files.set(lc, src);
   }
   for (const [lc, v] of Object.entries(S.profile.picks)) {
+    if (v === "@game") { files.set(lc, null); continue; }
     const src = sourceFor(lc, "build");
-    if (v === "@game") files.set(lc, null); else if (src) files.set(lc, src);
+    if (!src) continue;
+    if (!isGamePath(lc)) { addUnknown(src, lc); continue; }
+    files.set(lc, src);
+  }
+  // place what can be placed (adds lines to extra-mappings.txt), then plan again once
+  if (!guessed && unknown.size) {
+    const g = await guessMappings(unknown);
+    if (g.length) {
+      let old = ""; try { old = await apiText("/api/read", { p: winJoin(S.info.appDir, "extra-mappings.txt") }); } catch {}
+      await api("/api/write", { p: winJoin(S.info.appDir, "extra-mappings.txt") }, { method: "POST", body: (old.trim() ? old.trim() + "\n" : "") + g.map(([f, p]) => `${f};${p}`).join("\n") + "\n" });
+      await loadMappings();
+      return plan(g);
+    }
   }
   const remaps = [];
   for (const [lc, r] of Object.entries(S.profile.remap || {})) { files.delete(lc); remaps.push([lc, r]); }
-  return { files, unknown, remaps };
+  const fills = [];
+  const setNotes = await checkModelSets(files, unknown, fills);
+  return { files, unknown, remaps, setNotes, fills, guessed: guessed || [] };
+}
+// A mod's model must come with the skin files it lists (SFID): the game drawing a mod's .m2 with its own skins (or the
+// other way round) shows wrong shapes or crashes Wow.exe (seen: a succubus mod whose LOD skins weren't placed).
+// Missing skins are filled with a copy of the mod's own skin (fills: { lc, fid, src, from }). A model with no skin of
+// its own whose vertex count differs from the game's is left out, so the game's own model is used.
+async function checkModelSets(files, unknown, fills) {
+  const notes = [];
+  const fidLc = new Map();
+  for (const [lc, s] of files) if (s) { const f = fidOf(lc); if (f !== undefined) fidLc.set(f, lc); }
+  const from = (fid) => { const lc = fidLc.get(fid); return lc ? files.get(lc) : null; };
+  for (const [lc, src] of [...files]) {
+    if (!src || !lc.endsWith(".m2") || Object.keys(hairCfg(lc)).length) continue;
+    const gf = S.idByPath.get(lc);
+    if (!S.customPaths.has(lc) && gf !== undefined && !S.casc.has(gf)) continue; // this WoW version doesn't have the model
+    const r = await modM2Refs(src, lc);
+    if (!r) continue;
+    if (CHR && gf !== undefined) {
+      const cm = CHR.modelFor(gf);
+      const sk = cm ? [...CHR.skinnedFids(cm)].filter((f) => S.casc.has(f)) : [];
+      if (sk.length && !sk.some((f) => from(f) === src)) notes.push({ warn: false, text: `${src.name}: ${lc} uses separate skinned models (eyebrows, feathers, ...: ${sk.join(", ")}) that come from ${[...new Set(sk.map((f) => from(f)?.name || "the game"))].join(", ")}. If this mod changes the head or body shape, they can sit in the wrong place; the Models tab shows them.` });
+    }
+    if (!r.skinFids.length) continue;
+    // skins the game has, so it would use its own (IDs this WoW version doesn't have can't be mixed in)
+    const missing = r.skinFids.filter((f) => f && from(f) !== src && S.casc.has(f));
+    if (!missing.length) continue;
+    const stem = lc.slice(0, -3);
+    const nameOf = (f) => { const i = r.skinFids.indexOf(f); return i < r.numSkins ? `${stem}${pad(i, 2)}.skin` : `${stem}_lod${pad(i - r.numSkins + 1, 2)}.skin`; };
+    // the mod's own skin for this model: a placed one, else one it ships under a name the game doesn't know
+    const ownLc = r.skinFids.map((f) => from(f) === src ? fidLc.get(f) : null).find(Boolean)
+      || [nameOf(r.skinFids[0]), ...(unknown.get(src) || []).filter((u) => dirname(u) === dirname(lc) && basename(u).startsWith(basename(stem)) && u.endsWith(".skin"))].find((u) => src.files.has(u));
+    if (ownLc) {
+      // fill the gaps with a copy of the mod's own skin (a full-detail skin works for every LOD), as the hair mixer does
+      const done = [];
+      for (const f of missing) {
+        const t = lcForFid(f) || nameOf(f);
+        files.delete(t);
+        fills.push({ lc: t, fid: f, src, from: ownLc });
+        done.push(`${basename(t)} (ID ${f}${from(f) ? ", was from " + from(f).name : ""})`);
+      }
+      notes.push({ warn: true, text: `${src.name}: ${lc} didn't bring all its skin files; filled ${done.join(", ")} with a copy of its ${basename(ownLc)} (the game would have drawn this model with its own skins: crashes / wrong shapes).` });
+      continue;
+    }
+    // no skins of its own: fine as long as the mesh still fits the game's skins
+    let why = null;
+    if (gf !== undefined && S.casc.has(gf)) {
+      try { const g = m2Refs(await S.casc.readFid(gf), null); if (g && g.numVerts !== r.numVerts) why = `ships no skin files but has ${r.numVerts} vertices where the game's model has ${g.numVerts}`; } catch {}
+    }
+    if (!why) continue;
+    const drop = [lc];
+    for (const x of r.animFiles) { const y = fidLc.get(x.fid); if (y && files.get(y) === src && !drop.includes(y)) drop.push(y); }
+    for (const x of drop) files.set(x, null);
+    notes.push({ warn: true, text: `${src.name}: ${lc} ${why} -> LEFT OUT` + (drop.length > 1 ? ` with ${drop.length - 1} other file(s) of its set` : "") + "; the game's own model is used." });
+  }
+  return notes;
 }
 async function build(out) {
   out.style.display = "block"; out.textContent = "Working...";
   try {
-    const { files, unknown, remaps } = await plan();
+    const P = await plan();
+    const { files, unknown, remaps } = P;
     const lines = [];
     let fromGame = 0, swapped = 0;
     for (const [lc, r] of remaps) {
@@ -2083,23 +2246,45 @@ async function build(out) {
         lines.push(`K\t\t${lc}`); fromGame++;
       }
     }
+    for (const f of P.fills) lines.push(`L\t${winJoin(f.src.abs, f.src.files.get(f.from).rel)}\t${f.lc}`);
     lines.push("K\t\tLoadOrder-mappings.txt"); // the mapping file lives in the output folder too; keep it
     const r = await (await api("/api/build", {}, { method: "POST", body: lines.join("\n") })).json();
-    const rep = await checkMappings(null, files);
-    out.textContent = `Build done: ${lines.length} files in ${S.info.outputDir}\n` +
+    const rep = await checkMappings(null, P);
+    const offPicks = new Map(); for (const [, src] of files) if (src && !src.enabled) offPicks.set(src, (offPicks.get(src) || 0) + 1);
+    const nGame = lines.length - 1;
+    out.textContent = planWarnings(P) + `Build done: ${lines.length} files in ${S.info.outputDir}\n` +
       `  new hard links: ${r.linked}, copies: ${r.copied}, unchanged: ${r.unchanged}, removed: ${r.removed}, original game files written: ${fromGame}, swapped textures: ${swapped}\n` +
       (hairNotes.length ? `  mixed hair/parts:\n    ${hairNotes.join("\n    ")}\n` : "") +
       (r.errors && r.errors.length ? `  errors:\n    ${[].concat(r.errors).join("\n    ")}\n` : "") +
-      (unknown.length ? `  ${unknown.length} files skipped because the game doesn't know their path (no mapping), e.g. ${unknown.slice(0, 5).join(", ")}\n` : "") +
+      (offPicks.size ? `  from switched-off mods through per-file picks: ${[...offPicks].map(([s, n]) => `${s.name} (${n})`).join(", ")} (Load order tab > Per-file picks to remove them)\n` : "") +
+      `  Check: Arctium's console should say "Loaded N modded files" with N close to ${nGame}. A much lower N means files under names Arctium doesn't know.\n` +
+      unknownReport(unknown) +
       "\n" + rep;
     status("Build finished. Start the game through Arctium to use it.");
   } catch (e) { out.textContent = "Build failed: " + e.message; }
 }
-async function checkMappings(out, files) {
+// model sets left out, mapping lines added: shown first, they change what the game shows
+function planWarnings(P) {
+  const w = P.setNotes.filter((n) => n.warn), i = P.setNotes.filter((n) => !n.warn);
+  return (w.length ? `!! ${w.length} INCOMPLETE MODEL SET(S) (a mod's model drawn with the game's skins can crash the game or look wrong):\n  ${w.map((n) => n.text).join("\n  ")}\n\n` : "") +
+    (P.guessed.length ? `Placed ${P.guessed.length} mod file(s) the file list didn't know, from their file ID (added to extra-mappings.txt):\n  ${P.guessed.map(([f, p]) => `${f};${p}`).join("\n  ")}\n\n` : "") +
+    (i.length ? `Notes:\n  ${i.map((n) => n.text).join("\n  ")}\n\n` : "");
+}
+function unknownReport(unknown) {
+  if (!unknown.size) return "";
+  const n = [...unknown.values()].reduce((a, l) => a + l.length, 0);
+  let t = `  ${n} file(s) skipped because the game doesn't know their path (no mapping):\n`;
+  for (const [src, l] of unknown) t += `    ${src.name} (${l.length}): ${l.slice().sort().slice(0, 40).join(", ")}${l.length > 40 ? `, ... (${l.length - 40} more)` : ""}\n`;
+  return t;
+}
+async function checkMappings(out, P) {
   if (out) { out.style.display = "block"; out.textContent = "Checking models for missing textures..."; }
-  files ||= (await plan()).files;
+  const standalone = !P;
+  P ||= await plan();
+  const files = P.files;
   const inBuild = (lc) => files.has(lc) ? !!files.get(lc) || S.profile.picks[lc] === "@game" : false;
   const lines = new Map(); // fid -> path for the combined mapping file
+  for (const f of P.fills || []) lines.set(f.fid, f.lc); // skins filled with a copy: always named, whatever Arctium's list says
   const problems = [], fixes = [], unused = [];
   for (const [fid, m] of S.customMap) {
     if (inBuild(m.path) || S.idByPath.has(m.path)) lines.set(fid, m.path);
@@ -2121,22 +2306,9 @@ async function checkMappings(out, files) {
     if (out && ++n % 10 === 0) out.textContent = `Checking models... ${n}/${models.length}`;
     // a model your WoW version doesn't have is never shown, so its textures don't matter
     { const mf = S.idByPath.get(lc); if (mf !== undefined && !S.casc.has(mf)) continue; }
-    let txid = [];
-    try {
-      const abs = winJoin(src.abs, src.files.get(lc).rel);
-      const head = await apiBytes("/api/read", { p: abs, o: 0, n: 8 });
-      if (String.fromCharCode(...head.subarray(0, 4)) !== "MD21") continue;
-      const sz = new DataView(head.buffer).getUint32(4, true);
-      const total = src.files.get(lc).size;
-      if (8 + sz >= total) continue;
-      const tail = await apiBytes("/api/read", { p: abs, o: 8 + sz, n: total - 8 - sz });
-      const dv = new DataView(tail.buffer, tail.byteOffset, tail.byteLength);
-      for (let p = 0; p + 8 <= tail.length;) {
-        const id = String.fromCharCode(tail[p], tail[p + 1], tail[p + 2], tail[p + 3]); const size = dv.getUint32(p + 4, true);
-        if (id === "TXID") for (let k = 0; k < size / 4; k++) txid.push(dv.getUint32(p + 8 + 4 * k, true));
-        p += 8 + size;
-      }
-    } catch { continue; }
+    const refs = await modM2Refs(src, lc);
+    if (!refs) continue;
+    const txid = refs.txid;
     for (const fid of txid) {
       if (!fid || S.casc.has(fid) || lines.has(fid)) continue;
       const known = S.customMap.get(fid)?.path || S.pathById.get(fid);
@@ -2144,7 +2316,9 @@ async function checkMappings(out, files) {
       // unknown custom texture ID: try to guess from new textures in the same folder
       const dir = dirname(lc);
       const cands = [...files.keys()].filter((p) => dirname(p) === dir && p.endsWith(".blp") && !S.idByPath.has(p) && !S.customPaths.has(p));
-      if (cands.length === 1) { fixes.push(`${fid};${cands[0]}`); lines.set(fid, cands[0]); problems.push(`${lc}: texture ID ${fid} had no mapping; guessed ${basename(cands[0])} (added)`); }
+      const named = cands.find((p) => basename(p) === fid + ".blp" || basename(p).endsWith("_" + fid + ".blp"));
+      const g = named || (cands.length === 1 ? cands[0] : null);
+      if (g) { fixes.push(`${fid};${g}`); lines.set(fid, g); problems.push(`${lc}: texture ID ${fid} had no mapping; guessed ${basename(g)} (added)`); }
       else problems.push(`${lc}: texture ID ${fid} has no mapping -> will show bright green` + (cands.length ? ` (candidates: ${cands.map(basename).join(", ")})` : ""));
     }
   }
@@ -2160,7 +2334,7 @@ async function checkMappings(out, files) {
     (S.mappingConflicts.length ? `Duplicate IDs (first kept):\n  ${S.mappingConflicts.map((c) => `${c.fid}: kept ${c.kept.path} (${c.kept.origin}), dropped ${c.dropped.path} (${c.dropped.origin})`).join("\n  ")}\n` : "") +
     (problems.length ? `Problems:\n  ${problems.join("\n  ")}\n` : "No missing textures found in your build's models.\n") +
     (unused.length ? `${unused.length} mapping lines left out because their file isn't in your build (that mod is off): ${unused.slice(0, 4).join(", ")}${unused.length > 4 ? ", ..." : ""}\n` : "");
-  if (out) out.textContent = rep;
+  if (out) out.textContent = planWarnings(P) + rep + (standalone ? unknownReport(P.unknown) : "");
   return rep;
 }
 
