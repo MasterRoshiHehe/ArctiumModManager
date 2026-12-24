@@ -36,7 +36,7 @@ jobs:
           $notes = @"
           Built in public by this workflow from commit ${{ github.sha }} with the C# compiler that ships with Windows (``csc.exe``, .NET Framework 4). No packages, packer or obfuscation. The zip holds the exe and its full source (``src\``, ``web\``, ``data\``).
 
-          **Main change:** works with Arctium 0.4+, which leaves its ``filemapping.txt`` empty (Playable characters were missing). See README > File list.
+          **Main changes:** Build keeps model sets whole: mod files named after their file ID (wow.export placeholder names) or after their model (LOD skins) are placed automatically, and a modded model missing some of its skins gets a copy of its own skin, so the game no longer draws a mod model with the game's skins (this crashed Wow.exe with a succubus mod). Skipped files are listed per mod. Switching a mod off removes the per-file picks that use it. The Models tab shows skinned parts (Skyborne eyebrows, feathers). See README > Use.
 
           **Is this safe?** It's a local tool: it reads your WoW, mods and Arctium folders and writes only in its own folder and the build output folder. It runs a web server on localhost for its own window only. The only internet access is the optional community listfile download from github.com/wowdev/wow-listfile, started by a button. No admin rights, registry, startup entries or telemetry. Details in README > Is this safe?
 
